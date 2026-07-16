@@ -151,6 +151,18 @@ impl DocState {
                 Applied::Applied
             }
             Op::SetReg { node, key, val, ts } => {
+                // `primary_tag()` for `SetReg` is `node` — the identity of
+                // an already-existing element, already checked against the
+                // frontier by `apply`. But the write's actual logical time
+                // is `ts`, which is never covered by that check. A `ts` far
+                // beyond the frontier must independently be quarantined
+                // here, or an unguarded poisoned timestamp would silently
+                // persist in `regs` and (once Task 1.4 wires up `ts`-based
+                // LWW comparison on this same map) could permanently win
+                // every future comparison for that register.
+                if ts.0 > self.local_frontier.saturating_add(POISON_WINDOW) {
+                    return Applied::Poisoned;
+                }
                 let map_key = (node, key.clone());
                 if self.regs.get(&map_key) == Some(&(val.clone(), ts)) {
                     return Applied::NoOp;
@@ -275,5 +287,39 @@ mod tests {
         let near = tag(1, POISON_WINDOW);
         let result = state.apply(Op::Ins { tag: near, after: None, val: 'y' });
         assert_eq!(result, Applied::Applied);
+    }
+
+    #[test]
+    fn set_reg_with_far_future_ts_is_poison_even_when_node_is_known() {
+        use crate::tag::Lamport;
+
+        let mut state = DocState::new();
+        let node = tag(1, 1);
+
+        // The node itself is normal and already integrated — well within
+        // the causal frontier.
+        let result = state.apply(Op::Ins { tag: node, after: None, val: 'a' });
+        assert_eq!(result, Applied::Applied);
+        let before = state.clone();
+
+        // But the write's Lamport `ts` — not the `node` tag — is absurdly
+        // far beyond the frontier. `primary_tag()` for `SetReg` is `node`,
+        // so the top-level `apply` ceiling check alone would let this
+        // through; the `ts` must independently be checked against the same
+        // poison window inside the `SetReg` arm.
+        let poisoned_ts = Lamport(state.local_frontier() + POISON_WINDOW + 10);
+        let op = Op::SetReg {
+            node,
+            key: "color".into(),
+            val: "red".into(),
+            ts: poisoned_ts,
+        };
+
+        let result = state.apply(op);
+        assert_eq!(result, Applied::Poisoned);
+
+        // Poisoning must not mutate state at all — in particular, it must
+        // not insert into the `regs` map.
+        assert_eq!(state, before);
     }
 }
