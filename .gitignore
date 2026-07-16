@@ -1,0 +1,15 @@
+# Rust
+/target/
+**/*.rs.bk
+
+# WASM / web build output
+/web/pkg/
+/web/dist/
+node_modules/
+*.wasm
+
+# Bench artifacts
+/bench/out/
+
+# OS
+.DS_Store
