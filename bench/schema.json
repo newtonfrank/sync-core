@@ -1,0 +1,39 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://sync-core/bench/schema.json",
+  "title": "sync-core bench envelope",
+  "description": "JSON envelope emitted by every `make bench-*` target. One object per measured metric.",
+  "type": "object",
+  "required": ["metric", "value", "unit", "hardware", "harness", "threshold", "pass"],
+  "additionalProperties": false,
+  "properties": {
+    "metric": {
+      "type": "string",
+      "description": "Name of the measured quantity, e.g. \"merge_p99_latency\" or \"recover_1gb_wall_time\"."
+    },
+    "value": {
+      "type": "number",
+      "description": "Measured value in `unit`. 0 is a valid placeholder before real measurement exists."
+    },
+    "unit": {
+      "type": "string",
+      "description": "Unit for `value`, e.g. \"ms\", \"s\", \"ops_per_sec\"."
+    },
+    "hardware": {
+      "type": "string",
+      "description": "Auto-detected hardware string (CPU model + core count), never hand-typed."
+    },
+    "harness": {
+      "type": "string",
+      "description": "Tool that produced the measurement, e.g. \"criterion\" or \"placeholder\"."
+    },
+    "threshold": {
+      "type": "number",
+      "description": "Acceptance gate for this metric from the build plan (e.g. 2.0 for p99 < 2ms/op)."
+    },
+    "pass": {
+      "type": "boolean",
+      "description": "Whether `value` clears `threshold`. False until a real measurement exists."
+    }
+  }
+}

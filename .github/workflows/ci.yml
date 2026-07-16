@@ -1,0 +1,45 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # clean-machine: builds and tests the workspace from a bare GitHub-hosted
+  # runner image with no cached toolchain — proves `rust-toolchain.toml`
+  # alone is sufficient to reproduce the pinned 1.83 toolchain and that
+  # `cargo build --workspace` / `cargo test --workspace` are green with
+  # nothing pre-installed beyond the base image.
+  clean-machine:
+    name: clean-machine (build + test)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Remove any pre-installed Rust toolchain
+        run: rm -rf "$HOME/.cargo" "$HOME/.rustup"
+
+      - name: Install rustup
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Install pinned toolchain (from rust-toolchain.toml)
+        run: rustup show
+
+      - name: cargo build --workspace
+        run: cargo build --workspace --all-targets
+
+      - name: cargo test --workspace
+        run: cargo test --workspace
+
+      - name: make bench-merge (schema smoke test)
+        run: make bench-merge
+
+      - name: make bench-recover (schema smoke test)
+        run: make bench-recover

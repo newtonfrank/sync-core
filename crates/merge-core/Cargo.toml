@@ -1,0 +1,14 @@
+[package]
+name = "merge-core"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "CRDT + op model. no_std-friendly, no I/O."
+
+[lib]
+name = "merge_core"
+path = "src/lib.rs"
+
+[dependencies]

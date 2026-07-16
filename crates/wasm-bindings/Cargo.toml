@@ -1,0 +1,15 @@
+[package]
+name = "wasm-bindings"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "wasm-bindgen surface over merge-core + log-store."
+
+[lib]
+name = "wasm_bindings"
+path = "src/lib.rs"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
