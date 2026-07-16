@@ -194,6 +194,63 @@ impl DocState {
             self.apply_checked(op, tag);
         }
     }
+
+    /// The character stored at `tag`, or `None` if no such element has been
+    /// integrated. Used by [`crate::Rga::to_vec`] to map resolved tags back
+    /// to their values without exposing `Node` outside the crate.
+    pub(crate) fn val(&self, tag: Tag) -> Option<char> {
+        self.nodes.get(&tag).map(|node| node.val)
+    }
+
+    /// Resolved traversal order (Task 1.3): a pre-order walk of the forest
+    /// formed by `after` pointers, with tombstoned tags omitted entirely (no
+    /// gaps, no placeholders — a deleted element simply isn't yielded, but
+    /// its children still are, anchored to it as ever).
+    ///
+    /// Roots are elements with `after: None`; among any set of siblings that
+    /// share the same `after` parent (including the roots themselves), ties
+    /// are broken by `Tag`, **descending** — a newer/higher-tag concurrent
+    /// insert at a position lands closer to its parent than an older one.
+    /// This is an arbitrary but fixed convention (ascending would be an
+    /// equally valid choice); descending is what this crate uses, and it is
+    /// the only thing that matters for cross-replica agreement, since the
+    /// order is then a pure function of the (immutable) `Tag`s themselves,
+    /// never of the order ops happened to be applied in.
+    pub(crate) fn resolved_tags(&self) -> Vec<Tag> {
+        // Group every inserted element by its `after` parent. `BTreeMap` /
+        // `BTreeSet` keep iteration a pure function of content, never of
+        // insertion order — required for determinism across replicas.
+        let mut children: BTreeMap<Option<Tag>, BTreeSet<Tag>> = BTreeMap::new();
+        for (tag, node) in &self.nodes {
+            children.entry(node.after).or_default().insert(*tag);
+        }
+
+        let mut out = Vec::with_capacity(self.nodes.len());
+        self.walk_children(None, &children, &mut out);
+        out
+    }
+
+    /// Appends `parent`'s children (and their descendants) to `out`, in
+    /// descending-`Tag` sibling order. Recursive pre-order walk; see
+    /// [`Self::resolved_tags`] for the tie-break rationale.
+    fn walk_children(
+        &self,
+        parent: Option<Tag>,
+        children: &BTreeMap<Option<Tag>, BTreeSet<Tag>>,
+        out: &mut Vec<Tag>,
+    ) {
+        let Some(siblings) = children.get(&parent) else {
+            return;
+        };
+        // `BTreeSet` iterates ascending; `.rev()` gives the descending
+        // sibling order this module's tie-break convention calls for.
+        for &tag in siblings.iter().rev() {
+            if !self.deleted.contains(&tag) {
+                out.push(tag);
+            }
+            self.walk_children(Some(tag), children, out);
+        }
+    }
 }
 
 #[cfg(test)]
