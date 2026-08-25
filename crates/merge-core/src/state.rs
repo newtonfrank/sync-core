@@ -19,6 +19,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::op::Op;
+use crate::registers::RegMap;
 use crate::tag::Tag;
 
 /// Placeholder threshold for the "far future tag" poison check (Failure
@@ -66,10 +67,10 @@ pub struct DocState {
     /// Tombstoned target tags (from `Op::Del`). A target may be tombstoned
     /// before its `Ins` arrives; both orders converge to the same result.
     deleted: BTreeSet<Tag>,
-    /// Latest `(val, ts)` seen for each `(node, key)` register write. Not
-    /// last-write-wins yet (that's Task 1.4) — just enough bookkeeping to
-    /// make repeated `SetReg` applications idempotent.
-    regs: BTreeMap<(Tag, String), (String, crate::tag::Lamport)>,
+    /// Last-write-wins register map (Task 1.4): resolves concurrent
+    /// `SetReg` writes to the same `(node, key)` by comparing `(ts,
+    /// replica)`, never wall-clock time.
+    regs: RegMap,
     /// `Ins` ops buffered because their `after` parent hasn't been seen
     /// yet, keyed by the missing parent's tag.
     pending: BTreeMap<Tag, Vec<Op>>,
@@ -150,24 +151,27 @@ impl DocState {
                 self.drain_pending(tag);
                 Applied::Applied
             }
-            Op::SetReg { node, key, val, ts } => {
+            Op::SetReg { node, key, val, ts, replica } => {
                 // `primary_tag()` for `SetReg` is `node` — the identity of
                 // an already-existing element, already checked against the
                 // frontier by `apply`. But the write's actual logical time
                 // is `ts`, which is never covered by that check. A `ts` far
                 // beyond the frontier must independently be quarantined
                 // here, or an unguarded poisoned timestamp would silently
-                // persist in `regs` and (once Task 1.4 wires up `ts`-based
-                // LWW comparison on this same map) could permanently win
-                // every future comparison for that register.
+                // persist in `regs` and could permanently win every future
+                // comparison for that register.
                 if ts.0 > self.local_frontier.saturating_add(POISON_WINDOW) {
                     return Applied::Poisoned;
                 }
-                let map_key = (node, key.clone());
-                if self.regs.get(&map_key) == Some(&(val.clone(), ts)) {
+                // `RegMap::set` itself implements LWW resolution: it wins
+                // (mutates, returns `true`) iff `(ts, replica)` is strictly
+                // greater than whatever's currently stored, which covers
+                // both "genuinely new/concurrent write" and "re-applying
+                // the same op" (loses to itself, since `<=` doesn't win) in
+                // one comparison — no separate idempotency check needed.
+                if !self.regs.set(node, key.clone(), val, ts, replica) {
                     return Applied::NoOp;
                 }
-                self.regs.insert(map_key, (val, ts));
                 self.observe_frontier(tag);
                 self.drain_pending(tag);
                 Applied::Applied
@@ -370,6 +374,7 @@ mod tests {
             key: "color".into(),
             val: "red".into(),
             ts: poisoned_ts,
+            replica: ReplicaId(1),
         };
 
         let result = state.apply(op);

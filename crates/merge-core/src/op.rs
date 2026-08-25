@@ -13,7 +13,7 @@
 //! generic over a value type — a fixed shape keeps this task and the next
 //! two simple.
 
-use crate::tag::{Lamport, Tag};
+use crate::tag::{Lamport, ReplicaId, Tag};
 
 /// A single, replayable unit of change.
 ///
@@ -22,8 +22,11 @@ use crate::tag::{Lamport, Tag};
 /// causally anchored to (`None` means "insert at the very start"); `Del`
 /// carries the `target` tag of the element being tombstoned; `SetReg`
 /// carries the `node` tag whose attribute map is being written, alongside
-/// the Lamport timestamp `ts` of the write (used by Task 1.4's
-/// last-write-wins resolution — this task does not implement LWW itself).
+/// the Lamport timestamp `ts` of the write and the `replica` that performed
+/// it — together, `(ts, replica)` is what Task 1.4's `RegMap` compares to
+/// resolve concurrent writes to the same `(node, key)`, `replica` acting as
+/// the tie-break when two different replicas write the same `ts` before
+/// either has observed the other's clock.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Op {
     /// Insert `val` immediately after the element tagged `after` (or at the
@@ -44,6 +47,7 @@ pub enum Op {
         key: String,
         val: String,
         ts: Lamport,
+        replica: ReplicaId,
     },
 }
 
@@ -86,6 +90,7 @@ mod tests {
             key: "color".into(),
             val: "red".into(),
             ts: Lamport(3),
+            replica: ReplicaId(1),
         };
         assert_eq!(set.primary_tag(), t1);
     }

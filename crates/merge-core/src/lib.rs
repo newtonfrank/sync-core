@@ -5,11 +5,13 @@
 //! RGA sequence, LWW register map, tags, and op model land in Milestone 1.
 
 mod op;
+mod registers;
 mod rga;
 mod state;
 mod tag;
 
 pub use op::Op;
+pub use registers::RegMap;
 pub use rga::Rga;
 pub use state::{Applied, DocState};
 pub use tag::{Lamport, ReplicaId, Tag};
