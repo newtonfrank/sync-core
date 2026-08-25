@@ -257,6 +257,16 @@ impl DocState {
     }
 }
 
+/// Byte-identical convergence check across N replicas' folded state: `true`
+/// iff every state in `states` equals every other (`DocState`'s derived,
+/// structural `==` — `BTreeMap`/`BTreeSet`-backed, so this is a pure
+/// function of applied-op content, never of application order). Reused by
+/// Task 1.5's convergence property and, from Milestone 3 on, by `sim`'s
+/// per-schedule assertion. Vacuously `true` for 0 or 1 states.
+pub fn converge(states: &[&DocState]) -> bool {
+    states.windows(2).all(|pair| pair[0] == pair[1])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

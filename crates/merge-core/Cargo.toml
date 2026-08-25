@@ -12,3 +12,11 @@ name = "merge_core"
 path = "src/lib.rs"
 
 [dependencies]
+
+[dev-dependencies]
+# `fork`/`timeout` (default features) pull in `rusty-fork` -> `tempfile`,
+# whose newest patch releases need Cargo's `edition2024` feature -- not
+# available on the toolchain this workspace pins (1.83, per
+# `rust-toolchain.toml`). Neither feature is needed here: this crate's
+# proptest run is a plain in-process property test, no per-case forking.
+proptest = { version = "=1.4.0", default-features = false, features = ["std"] }
