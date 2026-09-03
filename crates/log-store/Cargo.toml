@@ -12,3 +12,4 @@ name = "log_store"
 path = "src/lib.rs"
 
 [dependencies]
+merge-core = { path = "../merge-core" }

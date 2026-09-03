@@ -3,3 +3,7 @@
 //! Native I/O only. Length-last CRC'd record segments, fsync-on-rotate
 //! writer, torn-write-tolerant recovery scan, and snapshot/manifest
 //! compaction. Stubbed in Milestone 0; implemented in Milestone 2.
+
+pub mod segment;
+
+pub use segment::{encode, try_decode, DecodeError, Record};
