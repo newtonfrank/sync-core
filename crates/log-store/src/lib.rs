@@ -5,5 +5,7 @@
 //! compaction. Stubbed in Milestone 0; implemented in Milestone 2.
 
 pub mod segment;
+pub mod writer;
 
 pub use segment::{encode, try_decode, DecodeError, Record};
+pub use writer::{Appended, BlockDev, FileDev, Writer};

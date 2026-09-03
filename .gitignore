@@ -13,3 +13,6 @@ node_modules/
 
 # OS
 .DS_Store
+
+# Local Claude Code worktrees & config
+.claude/
