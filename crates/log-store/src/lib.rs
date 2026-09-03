@@ -4,8 +4,10 @@
 //! writer, torn-write-tolerant recovery scan, and snapshot/manifest
 //! compaction. Stubbed in Milestone 0; implemented in Milestone 2.
 
+pub mod reader;
 pub mod segment;
 pub mod writer;
 
+pub use reader::{recover, replay, Recovered};
 pub use segment::{encode, try_decode, DecodeError, Record};
 pub use writer::{Appended, BlockDev, FileDev, Writer};
