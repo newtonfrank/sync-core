@@ -68,6 +68,15 @@ impl RegMap {
     pub fn get(&self, node: Tag, key: &str) -> Option<&str> {
         self.entries.get(&(node, key.to_string())).map(|(val, _, _)| val.as_str())
     }
+
+    /// Deterministic iteration over every stored register, ascending by
+    /// `(node, key)` (the `BTreeMap` key order). Used by
+    /// [`crate::DocState::snapshot_bytes`] to serialize the map canonically.
+    pub(crate) fn iter(
+        &self,
+    ) -> impl Iterator<Item = (&(Tag, String), &(String, Lamport, ReplicaId))> {
+        self.entries.iter()
+    }
 }
 
 #[cfg(test)]

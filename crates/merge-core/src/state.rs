@@ -234,6 +234,59 @@ impl DocState {
         out
     }
 
+    /// A canonical, deterministic byte serialization of the folded state.
+    ///
+    /// Two `DocState`s that are `==` produce byte-identical output, and the
+    /// encoding walks only `BTreeMap`/`BTreeSet`s in key order, so the bytes
+    /// are a pure function of applied-op content — never application order.
+    /// This is the representation the log-store snapshot (Milestone 2) and
+    /// the native/WASM parity check (Milestone 5) compare. `pending` is
+    /// deliberately excluded: buffered-but-unintegrated ops are not part of
+    /// the converged state.
+    pub fn snapshot_bytes(&self) -> Vec<u8> {
+        fn tag_u128(t: Tag) -> u128 {
+            ((t.replica.0 as u128) << 64) | (t.counter as u128)
+        }
+        fn put_str(buf: &mut Vec<u8>, s: &str) {
+            buf.extend_from_slice(&(s.len() as u32).to_le_bytes());
+            buf.extend_from_slice(s.as_bytes());
+        }
+
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"MCSNAP\x01");
+
+        buf.extend_from_slice(&(self.nodes.len() as u32).to_le_bytes());
+        for (tag, node) in &self.nodes {
+            buf.extend_from_slice(&tag_u128(*tag).to_le_bytes());
+            match node.after {
+                None => buf.push(0),
+                Some(a) => {
+                    buf.push(1);
+                    buf.extend_from_slice(&tag_u128(a).to_le_bytes());
+                }
+            }
+            buf.extend_from_slice(&(node.val as u32).to_le_bytes());
+        }
+
+        buf.extend_from_slice(&(self.deleted.len() as u32).to_le_bytes());
+        for tag in &self.deleted {
+            buf.extend_from_slice(&tag_u128(*tag).to_le_bytes());
+        }
+
+        let regs: Vec<_> = self.regs.iter().collect();
+        buf.extend_from_slice(&(regs.len() as u32).to_le_bytes());
+        for ((node, key), (val, ts, replica)) in regs {
+            buf.extend_from_slice(&tag_u128(*node).to_le_bytes());
+            put_str(&mut buf, key);
+            put_str(&mut buf, val);
+            buf.extend_from_slice(&ts.0.to_le_bytes());
+            buf.extend_from_slice(&replica.0.to_le_bytes());
+        }
+
+        buf.extend_from_slice(&self.local_frontier.to_le_bytes());
+        buf
+    }
+
     /// Appends `parent`'s children (and their descendants) to `out`, in
     /// descending-`Tag` sibling order. Recursive pre-order walk; see
     /// [`Self::resolved_tags`] for the tie-break rationale.
@@ -270,7 +323,7 @@ pub fn converge(states: &[&DocState]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tag::ReplicaId;
+    use crate::tag::{Lamport, ReplicaId};
 
     fn tag(replica: u64, counter: u64) -> Tag {
         Tag { replica: ReplicaId(replica), counter }
@@ -292,6 +345,41 @@ mod tests {
         // having applied it exactly once — not just "still contains the
         // element", but full structural equality.
         assert_eq!(state, after_first);
+    }
+
+    #[test]
+    fn snapshot_bytes_is_order_independent_and_excludes_pending() {
+        let a = tag(1, 1);
+        let b = tag(2, 2);
+        let ops = [
+            Op::Ins { tag: a, after: None, val: 'x' },
+            Op::Ins { tag: b, after: Some(a), val: 'y' },
+            Op::Del { target: a },
+            Op::SetReg {
+                node: b,
+                key: "k".into(),
+                val: "v".into(),
+                ts: Lamport(3),
+                replica: ReplicaId(2),
+            },
+        ];
+
+        let mut s1 = DocState::new();
+        for op in ops.iter().cloned() {
+            s1.apply(op);
+        }
+        // Same ops, reversed: buffering makes the intermediate path differ,
+        // the converged bytes must not.
+        let mut s2 = DocState::new();
+        for op in ops.iter().rev().cloned() {
+            s2.apply(op);
+        }
+        assert_eq!(s1.snapshot_bytes(), s2.snapshot_bytes());
+
+        // A dangling buffered Ins changes nothing in the snapshot.
+        let mut s3 = s1.clone();
+        s3.apply(Op::Ins { tag: tag(9, 5), after: Some(tag(9, 4)), val: 'z' });
+        assert_eq!(s3.snapshot_bytes(), s1.snapshot_bytes());
     }
 
     #[test]
