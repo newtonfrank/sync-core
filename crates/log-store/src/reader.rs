@@ -32,14 +32,24 @@ pub struct Recovered {
     pub truncated_at: Option<(usize, u64)>,
 }
 
-/// Replay an ordered list of segment buffers.
+/// Replay an ordered list of segment buffers into a fresh state.
 ///
 /// On hitting a record that will not decode, the offending buffer is
 /// truncated in place to its good prefix and replay stops. Pure: no I/O, so
 /// the recovery logic is testable without touching a filesystem.
 pub fn replay(segments: &mut [Vec<u8>]) -> Recovered {
-    let mut state = DocState::new();
-    let mut watermark = Lamport(0);
+    replay_from(DocState::new(), Lamport(0), segments)
+}
+
+/// Replay `segments` on top of an already-folded `state` (and its
+/// `watermark`) — the snapshot-plus-tail recovery path (Task 2.4): load a
+/// snapshot, then apply only the segment records written after it. Passing
+/// `DocState::new()` / `Lamport(0)` is exactly [`replay`].
+pub fn replay_from(
+    mut state: DocState,
+    mut watermark: Lamport,
+    segments: &mut [Vec<u8>],
+) -> Recovered {
     let mut truncated_at = None;
 
     'outer: for (idx, seg) in segments.iter_mut().enumerate() {

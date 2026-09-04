@@ -6,8 +6,10 @@
 
 pub mod reader;
 pub mod segment;
+pub mod snapshot;
 pub mod writer;
 
-pub use reader::{recover, replay, Recovered};
+pub use reader::{recover, replay, replay_from, Recovered};
 pub use segment::{encode, try_decode, DecodeError, Record};
+pub use snapshot::{load_newest_valid, persist, snapshot, Loaded, Manifest};
 pub use writer::{Appended, BlockDev, FileDev, Writer};

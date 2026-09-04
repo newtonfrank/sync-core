@@ -203,7 +203,7 @@ fn u128_to_tag(v: u128) -> Tag {
 }
 
 /// CRC32C (Castagnoli, reflected poly `0x82F63B78`), software bitwise.
-fn crc32c(bytes: &[u8]) -> u32 {
+pub(crate) fn crc32c(bytes: &[u8]) -> u32 {
     let mut crc: u32 = 0xFFFF_FFFF;
     for &b in bytes {
         crc ^= b as u32;
