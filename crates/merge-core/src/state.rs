@@ -287,6 +287,56 @@ impl DocState {
         buf
     }
 
+    /// Reconstruct a `DocState` from the bytes [`Self::snapshot_bytes`]
+    /// produced. Exact inverse: `load(&s.snapshot_bytes()) == Ok(s)` for any
+    /// `s` with no buffered `pending` ops (a snapshot is taken of converged
+    /// state, which by definition has none). `pending` comes back empty.
+    ///
+    /// Errors on a wrong magic, a buffer that ends mid-field, a `char` code
+    /// point that is not valid, non-UTF-8 register text, or trailing bytes
+    /// after a complete state — anything that means the blob is not exactly
+    /// what `snapshot_bytes` writes.
+    pub fn load(bytes: &[u8]) -> Result<Self, LoadError> {
+        let mut r = Cursor { buf: bytes, pos: 0 };
+        if r.take(7)? != b"MCSNAP\x01" {
+            return Err(LoadError::BadMagic);
+        }
+
+        let mut state = DocState::new();
+
+        for _ in 0..r.u32()? {
+            let tag = r.tag()?;
+            let after = match r.u8()? {
+                0 => None,
+                1 => Some(r.tag()?),
+                _ => return Err(LoadError::Malformed),
+            };
+            let val = char::from_u32(r.u32()?).ok_or(LoadError::BadChar)?;
+            state.nodes.insert(tag, Node { after, val });
+        }
+
+        for _ in 0..r.u32()? {
+            let tag = r.tag()?;
+            state.deleted.insert(tag);
+        }
+
+        for _ in 0..r.u32()? {
+            let node = r.tag()?;
+            let key = r.string()?;
+            let val = r.string()?;
+            let ts = crate::tag::Lamport(r.u64()?);
+            let replica = crate::tag::ReplicaId(r.u64()?);
+            state.regs.set(node, key, val, ts, replica);
+        }
+
+        state.local_frontier = r.u64()?;
+
+        if r.pos != r.buf.len() {
+            return Err(LoadError::TrailingBytes);
+        }
+        Ok(state)
+    }
+
     /// Appends `parent`'s children (and their descendants) to `out`, in
     /// descending-`Tag` sibling order. Recursive pre-order walk; see
     /// [`Self::resolved_tags`] for the tie-break rationale.
@@ -307,6 +357,61 @@ impl DocState {
             }
             self.walk_children(Some(tag), children, out);
         }
+    }
+}
+
+/// Why [`DocState::load`] could not reconstruct a state from a byte blob.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoadError {
+    /// The blob does not start with the `snapshot_bytes` magic.
+    BadMagic,
+    /// The blob ends partway through a field.
+    Truncated,
+    /// A field held a value the format does not allow (e.g. an `after` flag
+    /// byte that is neither 0 nor 1).
+    Malformed,
+    /// A stored `char` code point is not a valid Unicode scalar value.
+    BadChar,
+    /// Register key/value bytes are not valid UTF-8.
+    BadUtf8,
+    /// A complete state decoded, but bytes remain after it.
+    TrailingBytes,
+}
+
+/// A forward-only reader over a snapshot blob. Every accessor returns
+/// [`LoadError::Truncated`] rather than panicking when the buffer runs out.
+struct Cursor<'a> {
+    buf: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Cursor<'a> {
+    fn take(&mut self, n: usize) -> Result<&'a [u8], LoadError> {
+        let end = self.pos.checked_add(n).ok_or(LoadError::Truncated)?;
+        let slice = self.buf.get(self.pos..end).ok_or(LoadError::Truncated)?;
+        self.pos = end;
+        Ok(slice)
+    }
+    fn u8(&mut self) -> Result<u8, LoadError> {
+        Ok(self.take(1)?[0])
+    }
+    fn u32(&mut self) -> Result<u32, LoadError> {
+        Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
+    }
+    fn u64(&mut self) -> Result<u64, LoadError> {
+        Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
+    }
+    fn tag(&mut self) -> Result<Tag, LoadError> {
+        let v = u128::from_le_bytes(self.take(16)?.try_into().unwrap());
+        Ok(Tag {
+            replica: crate::tag::ReplicaId((v >> 64) as u64),
+            counter: v as u64,
+        })
+    }
+    fn string(&mut self) -> Result<String, LoadError> {
+        let len = self.u32()? as usize;
+        let bytes = self.take(len)?;
+        std::str::from_utf8(bytes).map(str::to_owned).map_err(|_| LoadError::BadUtf8)
     }
 }
 
@@ -380,6 +485,46 @@ mod tests {
         let mut s3 = s1.clone();
         s3.apply(Op::Ins { tag: tag(9, 5), after: Some(tag(9, 4)), val: 'z' });
         assert_eq!(s3.snapshot_bytes(), s1.snapshot_bytes());
+    }
+
+    #[test]
+    fn load_is_the_inverse_of_snapshot_bytes() {
+        let a = tag(1, 1);
+        let b = tag(2, 2);
+        let mut s = DocState::new();
+        s.apply(Op::Ins { tag: a, after: None, val: 'x' });
+        s.apply(Op::Ins { tag: b, after: Some(a), val: 'é' });
+        s.apply(Op::Del { target: a });
+        s.apply(Op::SetReg {
+            node: b,
+            key: "k颜色".into(),
+            val: "v".into(),
+            ts: Lamport(3),
+            replica: ReplicaId(2),
+        });
+
+        let bytes = s.snapshot_bytes();
+        let loaded = DocState::load(&bytes).expect("valid snapshot loads");
+
+        // Full structural equality: nodes, tombstones, registers, frontier.
+        assert_eq!(loaded, s);
+        // And re-serializing the loaded state is byte-identical.
+        assert_eq!(loaded.snapshot_bytes(), bytes);
+    }
+
+    #[test]
+    fn load_rejects_bad_magic_and_trailing_bytes() {
+        let mut ok = DocState::new();
+        ok.apply(Op::Ins { tag: tag(1, 1), after: None, val: 'q' });
+        let good = ok.snapshot_bytes();
+
+        assert!(DocState::load(&good[..good.len() - 1]).is_err(), "truncated");
+        let mut extra = good.clone();
+        extra.push(0);
+        assert!(DocState::load(&extra).is_err(), "trailing bytes");
+        let mut bad_magic = good.clone();
+        bad_magic[0] = b'Z';
+        assert!(DocState::load(&bad_magic).is_err(), "bad magic");
     }
 
     #[test]

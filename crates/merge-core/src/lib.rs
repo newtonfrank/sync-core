@@ -13,5 +13,5 @@ mod tag;
 pub use op::Op;
 pub use registers::RegMap;
 pub use rga::Rga;
-pub use state::{converge, Applied, DocState};
+pub use state::{converge, Applied, DocState, LoadError};
 pub use tag::{Lamport, ReplicaId, Tag};
