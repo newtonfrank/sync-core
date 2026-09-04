@@ -114,15 +114,24 @@ impl<E: Event> Sim<E> {
         self.queue.push(Reverse(Scheduled { at, seq, event }));
     }
 
+    /// Pop the next event, advancing the clock to its scheduled time and
+    /// recording a [`Step`]. `None` once the queue is empty. Lets a caller
+    /// that owns state outside the `Sim` (e.g. the network layer's delivery
+    /// log) drive the loop itself and still schedule between steps.
+    pub fn next_event(&mut self) -> Option<E> {
+        let Reverse(Scheduled { at, seq, event }) = self.queue.pop()?;
+        debug_assert!(at >= self.now, "virtual clock ran backwards");
+        self.now = at;
+        self.trace.push(Step { vtime: at, seq, label: event.label() });
+        Some(event)
+    }
+
     /// Run until the queue drains. Each popped event advances the clock to
     /// its `at`, appends a [`Step`] to the trace, then calls `step` — which
     /// may [`schedule`](Self::schedule) more events and draw from
     /// [`gen_range`](Self::gen_range).
     pub fn run_until_quiescent(&mut self, mut step: impl FnMut(&mut Sim<E>, E)) {
-        while let Some(Reverse(Scheduled { at, seq, event })) = self.queue.pop() {
-            debug_assert!(at >= self.now, "virtual clock ran backwards");
-            self.now = at;
-            self.trace.push(Step { vtime: at, seq, label: event.label() });
+        while let Some(event) = self.next_event() {
             step(self, event);
         }
     }
