@@ -12,3 +12,9 @@ name = "sim"
 path = "src/lib.rs"
 
 [dependencies]
+# ChaCha8 over `SmallRng` (which the plan names): a fixed 32-byte seed with
+# no degenerate zero-state and identical output on 32- and 64-bit targets,
+# so a failing seed reproduces on any machine (an acceptance gate). `rand`
+# is here only for the `Rng`/`SeedableRng` traits.
+rand = { version = "0.8", default-features = false }
+rand_chacha = { version = "0.3", default-features = false }

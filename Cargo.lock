@@ -168,6 +168,10 @@ version = "0.1.0"
 [[package]]
 name = "sim"
 version = "0.1.0"
+dependencies = [
+ "rand",
+ "rand_chacha",
+]
 
 [[package]]
 name = "syn"
