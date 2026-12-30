@@ -1,5 +1,249 @@
-//! wasm-bindings: wasm-bindgen surface over merge-core + log-store.
+//! wasm-bindings: the merge core for JavaScript.
 //!
-//! JS-callable `applyOp` / `exportState` / `recover`, built for
-//! `wasm32-unknown-unknown` with a native-parity gate against merge-core.
-//! Stubbed in Milestone 0; implemented in Milestone 5.
+//! [`Core`] is a [`Replica`] plus the encodings around it. It does no I/O:
+//! JavaScript stores the log records it hands out and moves its frames. What
+//! the caller must respect is the order: **store the records, then send the
+//! frame or an ack.** Peers rely on anything they have been told being
+//! durable.
+//!
+//! Text positions are in Unicode code points, not UTF-16 units.
+
+use log_store::{encode, scan};
+use merge_core::wire::{self, Msg};
+use merge_core::{Envelope, Replica, ReplicaId};
+use wasm_bindgen::prelude::*;
+
+/// One replica of a document.
+#[wasm_bindgen]
+pub struct Core {
+    replica: Replica,
+}
+
+/// What a local edit produced.
+#[wasm_bindgen(getter_with_clone)]
+pub struct Change {
+    /// Log records to append.
+    pub records: Vec<u8>,
+    /// The frame to send once they are stored.
+    pub frame: Vec<u8>,
+}
+
+/// What an incoming frame led to.
+#[wasm_bindgen(getter_with_clone)]
+#[derive(Default)]
+pub struct Received {
+    /// Log records to append; empty if the frame held nothing new.
+    pub records: Vec<u8>,
+    /// The author of each of those records.
+    pub authors: Vec<u64>,
+    /// If the frame was an ack: who sent it.
+    pub peer: Option<u64>,
+    /// How many ops the ack's sender lacks.
+    pub behind: u32,
+    /// Whether the ack's sender has ops that this replica lacks.
+    pub ahead: bool,
+    /// Whether the ack's sender had exactly this replica's state.
+    pub converged: bool,
+    /// Ops the sender lacks, to be sent back.
+    pub reply: Option<Vec<u8>>,
+}
+
+/// Most ops in one reply. The peer's next ack asks for the rest.
+const REPLY_LIMIT: usize = 5_000;
+
+#[wasm_bindgen]
+impl Core {
+    /// A replica with an empty document. The id must never have been used
+    /// before.
+    #[wasm_bindgen(constructor)]
+    pub fn new(id: u64) -> Core {
+        // No member list: browser tabs come and go, so there is no telling
+        // when everyone has seen a delete, and nothing is compacted.
+        Core { replica: Replica::new(ReplicaId(id), []) }
+    }
+
+    /// Restores a replica from its log. Fails if the log is damaged.
+    pub fn recover(id: u64, log: &[u8]) -> Result<Core, JsError> {
+        let mut core = Core::new(id);
+        scan(log, false, |env| {
+            core.replica.integrate(env);
+        })
+        .map_err(|e| JsError::new(&format!("the log is damaged at byte {}", e.offset)))?;
+        Ok(core)
+    }
+
+    /// Replaces `remove` characters at `index` with `insert`.
+    pub fn splice(&mut self, index: usize, remove: usize, insert: &str) -> Change {
+        let visible = self.replica.doc().visible();
+        let start = index.min(visible.len());
+        let end = start.saturating_add(remove).min(visible.len());
+        let mut made = Vec::new();
+        for (tag, _) in &visible[start..end] {
+            made.push(self.commit(self.replica.mint_delete(*tag)));
+        }
+        let mut after = start.checked_sub(1).map(|i| visible[i].0);
+        for c in insert.chars() {
+            let env = self.commit(self.replica.mint_insert(after, c));
+            after = Some(env.op.primary_tag());
+            made.push(env);
+        }
+        Change { records: records(&made), frame: wire::encode(&Msg::Ops(made)) }
+    }
+
+    /// Takes in a frame from a peer.
+    #[wasm_bindgen(js_name = applyOps)]
+    pub fn apply_ops(&mut self, frame: &[u8]) -> Result<Received, JsError> {
+        match wire::decode(frame).map_err(|e| JsError::new(&format!("bad frame: {e:?}")))? {
+            Msg::Ops(ops) => Ok(self.take_in(ops)),
+            Msg::Ack(ack) => {
+                let missing: Vec<Envelope> = self.replica.missing_from(&ack).cloned().collect();
+                let ahead = self.replica.lacks_something_in(&ack);
+                let received = Received {
+                    peer: Some(ack.from.0),
+                    behind: missing.len() as u32,
+                    ahead,
+                    converged: missing.is_empty()
+                        && !ahead
+                        && ack.digest == Some(self.replica.doc().digest()),
+                    reply: (!missing.is_empty()).then(|| {
+                        let batch = missing.into_iter().take(REPLY_LIMIT).collect();
+                        wire::encode(&Msg::Ops(batch))
+                    }),
+                    ..Received::default()
+                };
+                self.replica.receive_ack(ack);
+                Ok(received)
+            }
+        }
+    }
+
+    /// Takes in everything another local replica had in its log.
+    pub fn absorb(&mut self, log: &[u8]) -> Result<Received, JsError> {
+        let mut ops = Vec::new();
+        scan(log, false, |env| ops.push(env))
+            .map_err(|e| JsError::new(&format!("the log is damaged at byte {}", e.offset)))?;
+        Ok(self.take_in(ops))
+    }
+
+    /// The frame that tells peers what this replica has.
+    pub fn ack(&self) -> Vec<u8> {
+        let mut ack = self.replica.ack();
+        ack.digest = Some(self.replica.doc().digest());
+        wire::encode(&Msg::Ack(ack))
+    }
+
+    /// The document as a reader sees it.
+    pub fn text(&self) -> String {
+        self.replica.doc().visible().into_iter().map(|(_, c)| c).collect()
+    }
+
+    /// The canonical state bytes: equal for any two replicas, on any
+    /// platform, that have the same ops.
+    #[wasm_bindgen(js_name = exportState)]
+    pub fn export_state(&self) -> Vec<u8> {
+        self.replica.doc().snapshot_bytes()
+    }
+
+    /// The whole log, rebuilt from memory.
+    #[wasm_bindgen(js_name = exportLog)]
+    pub fn export_log(&self) -> Vec<u8> {
+        // Ordered so that everything comes after what it depends on.
+        let everything = merge_core::Ack { seen: Default::default(), ..self.replica.ack() };
+        let mut ops: Vec<Envelope> = self.replica.missing_from(&everything).cloned().collect();
+        ops.sort_by_key(|e| (e.lamport(), e.origin));
+        records(&ops)
+    }
+
+    /// Number of ops this replica has.
+    #[wasm_bindgen(getter)]
+    pub fn size(&self) -> f64 {
+        self.replica.seen().values().sum::<u64>() as f64
+    }
+}
+
+impl Core {
+    fn commit(&mut self, minted: Result<Envelope, merge_core::MintError>) -> Envelope {
+        let env = minted.expect("only live elements are visible");
+        self.replica.integrate(env.clone());
+        env
+    }
+
+    fn take_in(&mut self, ops: Vec<Envelope>) -> Received {
+        for env in ops {
+            self.replica.offer(env);
+        }
+        let mut taken = Vec::new();
+        while let Some(env) = self.replica.next_ready() {
+            self.replica.integrate(env.clone());
+            taken.push(env);
+        }
+        Received {
+            records: records(&taken),
+            authors: taken.iter().map(|e| e.origin.0).collect(),
+            ..Received::default()
+        }
+    }
+}
+
+fn records(ops: &[Envelope]) -> Vec<u8> {
+    ops.iter().flat_map(encode).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Two cores, everything `from` makes going straight to `to`.
+    fn send(change: &Change, to: &mut Core) {
+        to.apply_ops(&change.frame).ok().unwrap();
+    }
+
+    #[test]
+    fn edits_travel_and_logs_restore() {
+        let (mut a, mut b) = (Core::new(1), Core::new(2));
+        let first = a.splice(0, 0, "héllo 🦀");
+        send(&first, &mut b);
+        let second = b.splice(1, 4, "i");
+        send(&second, &mut a);
+        assert_eq!(a.text(), "hi 🦀");
+        assert_eq!(a.export_state(), b.export_state());
+
+        let log = [first.records, second.records].concat();
+        for log in [log, a.export_log()] {
+            let restored = Core::recover(1, &log).ok().unwrap();
+            assert_eq!(restored.export_state(), a.export_state());
+            assert_eq!(restored.size(), a.size());
+        }
+    }
+
+    #[test]
+    fn acks_fetch_what_is_missing_and_report_convergence() {
+        let (mut a, mut b) = (Core::new(1), Core::new(2));
+        a.splice(0, 0, "abc"); // never delivered
+        let got = a.apply_ops(&b.ack()).ok().unwrap();
+        assert_eq!((got.peer, got.behind, got.ahead, got.converged), (Some(2), 3, false, false));
+        assert!(b.apply_ops(&a.ack()).ok().unwrap().ahead);
+
+        let taken = b.apply_ops(&got.reply.unwrap()).ok().unwrap();
+        assert_eq!(taken.authors, [1, 1, 1]);
+        let got = a.apply_ops(&b.ack()).ok().unwrap();
+        assert!(got.converged && got.reply.is_none());
+    }
+
+    #[test]
+    fn out_of_range_splices_are_clamped() {
+        let mut a = Core::new(1);
+        a.splice(99, 99, "ab");
+        a.splice(1, usize::MAX, "");
+        assert_eq!(a.text(), "a");
+    }
+
+    #[test]
+    fn another_replicas_log_can_be_absorbed() {
+        let (mut a, mut b) = (Core::new(1), Core::new(2));
+        let log = a.splice(0, 0, "abc").records;
+        assert_eq!(b.absorb(&log).ok().unwrap().authors.len(), 3);
+        assert_eq!(b.absorb(&log).ok().unwrap().authors.len(), 0);
+        assert_eq!(b.text(), "abc");
+    }
+}
