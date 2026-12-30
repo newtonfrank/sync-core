@@ -21,6 +21,7 @@ use merge_core::{crc32c, Ack, Envelope, MintError, Offered, Replica, ReplicaId, 
 
 use crate::dir::{file_name, generations, Dir};
 use crate::reader::scan;
+use crate::segment::{extend_checksum, split_records};
 use crate::snapshot::{load_newest_valid, persist, Manifest};
 use crate::writer::{BlockDev, Writer, DEFAULT_SEGMENT_CAP};
 
@@ -29,9 +30,10 @@ use crate::writer::{BlockDev, Writer, DEFAULT_SEGMENT_CAP};
 pub enum OpenError {
     Io(io::Error),
     /// Committed data is damaged or missing. The replica cannot resume: it no
-    /// longer knows which of its own sequence numbers it has used. The way
-    /// back is to start an empty store under a new replica id and let peers
-    /// resend.
+    /// longer knows which of its own sequence numbers it has used. If the
+    /// peers never compact, an empty store under a new replica id will be
+    /// sent everything again. If they do, they no longer have it all, and the
+    /// way back is a copy of the directory.
     Corrupt { file: String, detail: &'static str },
     /// The directory belongs to a different replica.
     WrongReplica(ReplicaId),
@@ -94,7 +96,7 @@ pub struct Store<D: Dir> {
     /// Number of the segment `writer` is appending to.
     segment: u64,
     segment_cap: u64,
-    /// CRC32C of each closed segment that a future snapshot must vouch for.
+    /// Checksum of each closed segment that a future snapshot must vouch for.
     closed: BTreeMap<u64, u32>,
     newest: Option<Generation>,
 }
@@ -114,10 +116,13 @@ impl<D: Dir> Store<D> {
         let (mut replica, newest) = match snapshot {
             Some(s) => {
                 let m = s.manifest;
-                // As with the log's tail: this may have been written but not
-                // flushed, and from here on it is relied upon.
+                // As in `Writer::resume`: this may be in the page cache only,
+                // and from here on it is relied upon.
                 for extension in ["snap", "manifest"] {
-                    dir.open(&file_name(m.snapshot_id, extension))?.sync()?;
+                    let mut dev = dir.open(&file_name(m.snapshot_id, extension))?;
+                    let bytes = dev.read_all()?;
+                    dev.write_at(0, &bytes)?;
+                    dev.sync()?;
                 }
                 (s.value, Some(Generation { id: m.snapshot_id, tail_segment: m.tail_segment }))
             }
@@ -129,13 +134,13 @@ impl<D: Dir> Store<D> {
 
         // The segments to replay must run without a gap from where the
         // snapshot ends to the furthest point any snapshot says the log had
-        // reached.
+        // reached. The segment a snapshot ends at existed before it did.
         let first = newest.map_or(1, |g| g.tail_segment);
         let present: Vec<u64> =
             generations(&dir, "seg")?.into_iter().filter(|n| *n >= first).collect();
         let reached = skipped.iter().map(|m| m.tail_segment - 1).max().unwrap_or(0);
         let last = present.last().copied().unwrap_or(first).max(reached);
-        if !present.is_empty() || reached >= first {
+        if !present.is_empty() || reached >= first || newest.is_some() {
             if let Some(gap) = (first..=last).find(|n| present.binary_search(n).is_err()) {
                 return Err(corrupt(file_name(gap, "seg"), "missing"));
             }
@@ -148,19 +153,20 @@ impl<D: Dir> Store<D> {
         for &n in &present {
             let is_last = n == last;
             let mut bytes = dir.read(&file_name(n, "seg"))?;
-            let end = scan(&bytes, is_last, |env| {
-                replica.integrate(env);
-            })
-            .map_err(|_| corrupt(file_name(n, "seg"), "a committed record is damaged"))?;
-            bytes.truncate(end);
-            let crc = crc32c(&bytes);
-            if vouched.get(&n).is_some_and(|want| *want != crc) {
+            let mut in_sequence = true;
+            scan(&mut bytes, is_last, |env| in_sequence &= replica.integrate(env).is_some())
+                .map_err(|_| corrupt(file_name(n, "seg"), "a committed record is damaged"))?;
+            if !in_sequence || (bytes.is_empty() && !is_last) {
+                return Err(corrupt(file_name(n, "seg"), "records are missing in or before it"));
+            }
+            let checksum = split_records(&bytes).fold(0, extend_checksum);
+            if vouched.get(&n).is_some_and(|want| *want != checksum) {
                 return Err(corrupt(file_name(n, "seg"), "does not match its recorded checksum"));
             }
             if is_last {
                 tail = bytes;
             } else {
-                closed.insert(n, crc);
+                closed.insert(n, checksum);
             }
         }
 
@@ -184,6 +190,12 @@ impl<D: Dir> Store<D> {
         self.segment_cap = cap;
         self.writer = self.writer.with_cap(cap);
         self
+    }
+
+    /// Whether a flush has failed, so that the log accepts nothing more until
+    /// the store is dropped and opened again.
+    pub fn must_reopen(&self) -> bool {
+        self.writer.has_failed()
     }
 
     pub fn replica(&self) -> &Replica {
@@ -243,15 +255,21 @@ impl<D: Dir> Store<D> {
         Ok(())
     }
 
-    /// Closes the current segment and moves to the next. The new file must
-    /// durably exist before anything in it can count as committed.
+    /// Closes the current segment and moves to the next. The current one must
+    /// be clean before the next exists, because recovery takes any segment
+    /// but the last to be. And the next must durably exist before anything in
+    /// it can count as committed.
     fn start_segment(&mut self) -> io::Result<()> {
+        self.writer.clean()?;
         let next = self.segment + 1;
         let dev = self.dir.open(&file_name(next, "seg"))?;
-        self.dir.sync()?;
-        let crc = self.writer.committed_crc();
-        self.writer.rotate(dev)?;
-        self.closed.insert(self.segment, crc);
+        let checksum = self.writer.checksum();
+        if let Err(e) = self.dir.sync().and_then(|()| self.writer.rotate(dev)) {
+            // The next segment may exist, so this one must not grow.
+            self.writer.fail();
+            return Err(e);
+        }
+        self.closed.insert(self.segment, checksum);
         self.segment = next;
         Ok(())
     }
@@ -265,7 +283,10 @@ impl<D: Dir> Store<D> {
             self.start_segment()?;
         }
 
-        let id = generations(&self.dir, "snap")?.last().map_or(1, |n| n + 1);
+        // Above every file there is, so as not to write over half of an
+        // earlier attempt.
+        let used = [generations(&self.dir, "snap")?, generations(&self.dir, "manifest")?];
+        let id = used.iter().flatten().max().map_or(1, |n| n + 1);
         let blob = self.replica.checkpoint();
         let manifest = Manifest {
             snapshot_id: id,
@@ -456,6 +477,69 @@ mod tests {
             b.truncate(first_record);
         });
         assert_corrupt(&dir);
+    }
+
+    #[test]
+    fn records_missing_between_intact_ones_are_an_error() {
+        for keep_file in [true, false] {
+            let dir = TempDir::new("emptied");
+            let mut store = open(&dir).unwrap().with_segment_cap(1);
+            type_text(&mut store, "abc");
+            drop(store);
+            if keep_file {
+                dir.0.write(&file_name(2, "seg"), b"").unwrap();
+            } else {
+                dir.0.write(&file_name(2, "seg"), &dir.0.read(&file_name(1, "seg")).unwrap()).unwrap();
+            }
+            assert!(matches!(open(&dir), Err(OpenError::Corrupt { .. })));
+        }
+    }
+
+    #[test]
+    fn the_segment_a_snapshot_ends_at_must_exist() {
+        let dir = TempDir::new("no-tail");
+        let mut store = open(&dir).unwrap();
+        type_text(&mut store, "abc");
+        store.checkpoint().unwrap();
+        type_text(&mut store, "d");
+        dir.0.remove(&file_name(store.segment, "seg")).unwrap();
+        drop(store);
+        assert!(matches!(open(&dir), Err(OpenError::Corrupt { .. })));
+    }
+
+    #[test]
+    fn replaced_records_do_not_pass_for_the_originals() {
+        // Both variants are valid records of the same length. Only the
+        // manifest can tell which of them it was that got acknowledged.
+        let segment_after = |text: &str| {
+            let dir = TempDir::new("variant");
+            let mut store = open(&dir).unwrap();
+            type_text(&mut store, text);
+            dir.0.read(&file_name(1, "seg")).unwrap()
+        };
+        let dir = TempDir::new("replaced");
+        let mut store = open(&dir).unwrap();
+        type_text(&mut store, "x");
+        store.checkpoint().unwrap();
+        drop(store);
+        damage(&dir, file_name(1, "snap"), |b| b[20] ^= 1);
+        assert_eq!(text(&open(&dir).unwrap()), "x");
+        dir.0.write(&file_name(1, "seg"), &segment_after("y")).unwrap();
+        assert!(matches!(open(&dir), Err(OpenError::Corrupt { .. })));
+    }
+
+    #[test]
+    fn a_new_snapshot_never_reuses_a_number() {
+        let dir = TempDir::new("numbers");
+        let mut store = open(&dir).unwrap();
+        for part in ["a", "b", "c"] {
+            type_text(&mut store, part);
+            store.checkpoint().unwrap();
+        }
+        drop(store);
+        dir.0.remove(&file_name(3, "snap")).unwrap();
+        open(&dir).unwrap().checkpoint().unwrap();
+        assert_eq!(generations(&dir.0, "snap").unwrap(), [2, 4]);
     }
 
     #[test]

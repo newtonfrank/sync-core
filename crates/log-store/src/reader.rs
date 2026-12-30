@@ -1,7 +1,6 @@
 //! Recovery scan of one segment.
 //!
-//! A record that will not decode means one of two very different things, and
-//! [`scan`] tells them apart:
+//! A record that will not decode means one of two very different things:
 //!
 //! - **A torn tail.** The process died during an append. The record was never
 //!   committed, nobody was told it was, and cutting it off loses nothing.
@@ -11,16 +10,25 @@
 //!   peers would discard as duplicates: permanent divergence. So this is an
 //!   error, never a truncation.
 //!
-//! Only the last record of the last segment can be torn: appends are
-//! sequential, and a segment is closed only after its last append succeeded.
-//! So a bad record is corruption if the segment is closed, or if anything
-//! after the bad record still decodes. The one case this cannot recognise is
-//! damage to the very last committed record, which looks exactly like a torn
-//! one.
+//! [`scan`] can tell them apart because of the order in which
+//! [`crate::Writer`] puts a record on disk: everything but the length, flush,
+//! then the length, flush. So for the last record of the last segment, the
+//! only place where an append can have been interrupted:
+//!
+//! | length   | the rest | what happened                                      |
+//! |----------|----------|----------------------------------------------------|
+//! | zero     | bad      | torn: the first flush did not complete             |
+//! | any      | intact   | the length was cut short, or damaged; both         |
+//! |          |          | repairable, since the file's end gives it away     |
+//! | non-zero | bad      | corruption: the rest was flushed before the length |
+//!
+//! Anywhere else, a bad record is corruption. One damaged byte is therefore
+//! always noticed. What can still pass for a torn tail is damage that hits
+//! the last record twice, once zeroing its length.
 
 use merge_core::Envelope;
 
-use crate::segment::try_decode;
+use crate::segment::{try_decode, CRC_LEN, HEADER_LEN};
 
 /// A committed record failed to decode, at this byte offset.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,28 +36,49 @@ pub struct Corruption {
     pub offset: u64,
 }
 
-/// Feeds every record in `segment` to `visit`, in order, and returns the
-/// length of the committed prefix. Set `is_last` for the segment that was
+/// Feeds every record in `segment` to `visit`, in order, and leaves exactly
+/// the committed records in `segment`. Set `is_last` for the segment that was
 /// being appended to; only there is a torn tail legitimate.
 pub fn scan(
-    segment: &[u8],
+    segment: &mut Vec<u8>,
     is_last: bool,
     mut visit: impl FnMut(Envelope),
-) -> Result<usize, Corruption> {
+) -> Result<(), Corruption> {
     let mut end = 0;
     while end < segment.len() {
-        let Ok((env, consumed)) = try_decode(&segment[end..]) else {
-            let record_follows =
-                || (end + 1..segment.len()).any(|at| try_decode(&segment[at..]).is_ok());
-            if !is_last || record_follows() {
-                return Err(Corruption { offset: end as u64 });
-            }
-            break;
-        };
-        visit(env);
-        end += consumed;
+        if let Ok((env, consumed)) = try_decode(&segment[end..]) {
+            visit(env);
+            end += consumed;
+            continue;
+        }
+        let corruption = Corruption { offset: end as u64 };
+        if !is_last {
+            return Err(corruption);
+        }
+        if let Some((env, length)) = with_length_from_file_size(&segment[end..]) {
+            segment[end..end + 4].copy_from_slice(&length);
+            visit(env);
+            return Ok(());
+        }
+        let length_written = segment[end..].iter().take(4).any(|byte| *byte != 0);
+        let record_follows = || (end + 1..segment.len()).any(|at| try_decode(&segment[at..]).is_ok());
+        if length_written || record_follows() {
+            return Err(corruption);
+        }
+        segment.truncate(end);
     }
-    Ok(end)
+    Ok(())
+}
+
+/// Decodes `tail` as a single record that ends where the file does, whatever
+/// its length field says. Returns the length it should have said, too.
+fn with_length_from_file_size(tail: &[u8]) -> Option<(Envelope, [u8; 4])> {
+    let payload_len = tail.len().checked_sub(HEADER_LEN + CRC_LEN)?;
+    let length = u32::try_from(payload_len).ok()?.to_le_bytes();
+    let mut record = tail.to_vec();
+    record[..4].copy_from_slice(&length);
+    let (env, _) = try_decode(&record).ok()?;
+    Some((env, length))
 }
 
 #[cfg(test)]
@@ -64,37 +93,48 @@ mod tests {
         Envelope { origin: ReplicaId(1), seq: n, op: Op::Ins { tag: tag(n), after, val: 'x' } }
     }
 
-    fn run(segment: &[u8], is_last: bool) -> Result<(Vec<Envelope>, usize), Corruption> {
-        let mut out = Vec::new();
-        let end = scan(segment, is_last, |e| out.push(e))?;
-        Ok((out, end))
+    fn run(segment: &[u8], is_last: bool) -> Result<(Vec<Envelope>, Vec<u8>), Corruption> {
+        let (mut out, mut segment) = (Vec::new(), segment.to_vec());
+        scan(&mut segment, is_last, |e| out.push(e))?;
+        Ok((out, segment))
+    }
+
+    fn records(range: std::ops::RangeInclusive<u64>) -> Vec<u8> {
+        range.flat_map(|n| encode(&rec(n))).collect()
     }
 
     #[test]
     fn recover_ignores_torn_tail() {
-        let good: Vec<u8> = (1..=3).flat_map(|n| encode(&rec(n))).collect();
+        let good = records(1..=3);
         let torn = encode(&rec(4));
         for cut in 0..torn.len() {
-            // A short tail, and one whose length and CRC slots were never
-            // filled in.
-            let short = [&good[..], &torn[..cut]].concat();
-            let mut hollow = [&good[..], &[0; 4], &torn[4..]].concat();
-            hollow.truncate(good.len() + 4 + cut);
-            for segment in [short, hollow] {
-                assert_eq!(run(&segment, true), Ok((vec![rec(1), rec(2), rec(3)], good.len())));
-            }
+            // As much of the body as made it, and no length.
+            let mut segment = [&good[..], &[0; 4], &torn[4..]].concat();
+            segment.truncate(good.len() + cut);
+            assert_eq!(run(&segment, true), Ok((vec![rec(1), rec(2), rec(3)], good.clone())));
         }
     }
 
     #[test]
-    fn damage_to_a_committed_record_is_reported_not_truncated() {
-        let one = encode(&rec(1)).len();
-        let good: Vec<u8> = (1..=3).flat_map(|n| encode(&rec(n))).collect();
-        for byte in one..2 * one {
+    fn a_length_cut_short_is_filled_in() {
+        let (good, all) = (records(1..=3), records(1..=4));
+        for written in 0..4 {
+            let mut segment = all.clone();
+            segment[good.len() + written..good.len() + 4].fill(0);
+            assert_eq!(run(&segment, true), Ok(((1..=4).map(rec).collect(), all.clone())));
+        }
+    }
+
+    #[test]
+    fn no_flipped_bit_anywhere_goes_unnoticed() {
+        let good = records(1..=3);
+        for bit in 0..good.len() * 8 {
             let mut bad = good.clone();
-            bad[byte] ^= 0x10;
-            let want = Err(Corruption { offset: one as u64 });
-            assert_eq!(run(&bad, true), want, "byte {byte}");
+            bad[bit / 8] ^= 1 << (bit % 8);
+            let outcome = run(&bad, true);
+            let repaired = Ok(((1..=3).map(rec).collect(), good.clone()));
+            assert!(outcome.is_err() || outcome == repaired, "bit {bit}: {outcome:?}");
+            assert!(run(&bad, false).is_err(), "bit {bit} of a closed segment");
         }
     }
 

@@ -1,4 +1,4 @@
-//! Length-last CRC'd record format (Task 2.1).
+//! The record format.
 //!
 //! On-disk record layout, in bytes:
 //!
@@ -9,21 +9,16 @@
 //! One record is one [`Envelope`]. The 29-byte fixed header (`payload_len`,
 //! `op_type`, `lamport`, `tag`) is followed by a payload — the author and
 //! their sequence number, then whatever the op type needs — and a trailing
-//! CRC32C (Castagnoli) that covers every byte preceding it. The **length and CRC are written last** by
-//! the writer (Task 2.2): a crash mid-append leaves a record whose declared
-//! length or checksum does not match its bytes, which [`try_decode`] reports
-//! as [`DecodeError::Torn`] rather than ever surfacing a false-valid record.
-//!
-//! A checksum mismatch on an otherwise complete record is a different, harder
-//! failure — bit-rot or a partial overwrite of committed data — and is
-//! reported as the terminal [`DecodeError::Crc`].
+//! CRC32C (Castagnoli) that covers every byte before it, length included. The
+//! writer puts the **length on disk last**, after everything else has been
+//! flushed; [`crate::reader`] explains what that makes possible.
 
-use merge_core::{crc32c, Envelope, Lamport, Op, ReplicaId, Tag};
+use merge_core::{crc32c, crc32c_append, Envelope, Lamport, Op, ReplicaId, Tag};
 
 /// Fixed header size: `u32` + `u8` + `u64` + `u128`.
-const HEADER_LEN: usize = 4 + 1 + 8 + 16;
+pub(crate) const HEADER_LEN: usize = 4 + 1 + 8 + 16;
 /// Trailing CRC32C size.
-const CRC_LEN: usize = 4;
+pub(crate) const CRC_LEN: usize = 4;
 /// Upper bound on a single record's payload. A declared `payload_len` above
 /// this is treated as a torn/garbage tail rather than a real record, so a
 /// corrupt length field can never trigger a multi-gigabyte allocation. The
@@ -38,12 +33,9 @@ const OP_SETREG: u8 = 2;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DecodeError {
     /// The buffer ends before the record does, or its declared length is
-    /// impossible. Recovery truncates the log here and keeps everything
-    /// before it. Not terminal.
+    /// impossible.
     Torn,
-    /// A complete record whose CRC32C does not match its bytes: bit-rot or a
-    /// partial overwrite of already-committed data. Terminal — recovery must
-    /// not silently discard it.
+    /// A complete record whose CRC32C does not match its bytes.
     Crc,
 }
 
@@ -61,6 +53,23 @@ pub fn encode(env: &Envelope) -> Vec<u8> {
     let crc = crc32c(&buf);
     buf.extend_from_slice(&crc.to_le_bytes());
     buf
+}
+
+/// Splits a run of valid records into the bytes of each.
+pub(crate) fn split_records(mut valid: &[u8]) -> impl Iterator<Item = &[u8]> {
+    std::iter::from_fn(move || {
+        let payload_len = u32::from_le_bytes(*valid.first_chunk()?) as usize;
+        let (record, rest) = valid.split_at(HEADER_LEN + payload_len + CRC_LEN);
+        valid = rest;
+        Some(record)
+    })
+}
+
+/// Extends a checksum of a run of records by one more. The record's own CRC
+/// is left out: the CRC of data followed by its CRC is a constant, so with
+/// them in, the checksum would depend only on the records' lengths.
+pub(crate) fn extend_checksum(checksum: u32, record: &[u8]) -> u32 {
+    crc32c_append(checksum, &record[..record.len() - CRC_LEN])
 }
 
 /// Try to decode the record at the front of `buf`.

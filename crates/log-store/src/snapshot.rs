@@ -30,7 +30,7 @@ pub struct Manifest {
     pub gc_watermark: Lamport,
     /// The first log segment *not* covered by this snapshot.
     pub tail_segment: u64,
-    /// CRC32C of the covered segments still on disk when the snapshot was
+    /// Checksum of the covered segments still on disk when the snapshot was
     /// taken, ending with segment `tail_segment - 1`. If this blob turns out
     /// to be damaged, recovery replays those segments instead, and checks
     /// them against these first. Record CRCs alone would miss a closed
@@ -41,7 +41,7 @@ pub struct Manifest {
 }
 
 impl Manifest {
-    /// `(segment number, CRC32C)` for each entry of `segment_hashes`.
+    /// `(segment number, checksum)` for each entry of `segment_hashes`.
     pub fn covered_segments(&self) -> impl Iterator<Item = (u64, u32)> + '_ {
         let first = self.tail_segment - self.segment_hashes.len() as u64;
         (first..).zip(self.segment_hashes.iter().copied())

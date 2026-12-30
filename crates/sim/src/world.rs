@@ -35,6 +35,8 @@ pub struct Profile {
     pub partitions: u64,
     pub kills: u64,
     pub full_disks: u64,
+    /// Flushes that fail.
+    pub sync_failures: u64,
     /// Snapshot + compaction attempts.
     pub checkpoints: u64,
     /// Whether a crash may also damage the newest snapshot.
@@ -57,6 +59,7 @@ impl Profile {
             partitions: 0,
             kills: 0,
             full_disks: 0,
+            sync_failures: 0,
             checkpoints: 0,
             snapshot_rot: false,
             lamport_bombs: 0,
@@ -86,6 +89,7 @@ impl Profile {
             partitions: some(5),
             kills: some(6),
             full_disks: some(2),
+            sync_failures: some(3),
             checkpoints: some(12),
             snapshot_rot: some(1) == 1,
             lamport_bombs: some(2),
@@ -115,6 +119,7 @@ pub enum TraceEvent {
     Partitioned { a: u64, b: u64, window: u64 },
     DiskFull { replica: u64 },
     DiskFreed { replica: u64 },
+    SyncWillFail { replica: u64 },
     Bombed { replica: u64 },
     Crashed { replica: u64, power_lost: bool, snapshot_damaged: bool },
     Recovered { replica: u64, digest: u32, in_flight_survived: bool },
@@ -127,6 +132,7 @@ pub enum TraceEvent {
 pub struct Stats {
     pub edits: u64,
     pub refused_edits: u64,
+    pub reopened_after_sync_failure: u64,
     pub duplicates: u64,
     pub out_of_order: u64,
     pub messages: u64,
@@ -145,6 +151,7 @@ impl Stats {
     pub fn add(&mut self, other: &Stats) {
         self.edits += other.edits;
         self.refused_edits += other.refused_edits;
+        self.reopened_after_sync_failure += other.reopened_after_sync_failure;
         self.duplicates += other.duplicates;
         self.out_of_order += other.out_of_order;
         self.messages += other.messages;
@@ -216,6 +223,7 @@ enum Action {
     Restart,
     FillDisk,
     FreeDisk,
+    FailSync,
     Bomb,
     Partition,
     Heal,
@@ -278,6 +286,7 @@ impl<'a> World<'a> {
             (Action::Partition, p.partitions),
             (Action::Kill, p.kills),
             (Action::FillDisk, p.full_disks),
+            (Action::FailSync, p.sync_failures),
             (Action::Checkpoint, p.checkpoints),
             (Action::Bomb, p.lamport_bombs),
         ];
@@ -368,6 +377,11 @@ impl<'a> World<'a> {
                 self.nodes[node].disk.free_space();
                 self.note(TraceEvent::DiskFreed { replica: self.nodes[node].id.0 });
             }
+            Action::FailSync => {
+                let after = self.net.gen_range(0, 8);
+                self.nodes[node].disk.fail_sync_after(after);
+                self.note(TraceEvent::SyncWillFail { replica: self.nodes[node].id.0 });
+            }
             Action::Bomb => {
                 let to = self.nodes[node].id;
                 let origin = ReplicaId(u64::MAX);
@@ -396,9 +410,9 @@ impl<'a> World<'a> {
         for node in 0..self.nodes.len() {
             let disk = &self.nodes[node].disk;
             disk.free_space();
-            if let Process::Up(_) = self.nodes[node].process {
-                disk.restart_process(); // disarms a fuse that never blew
-            } else {
+            disk.sync_works_again();
+            disk.restart_process(); // disarms a fuse that never blew
+            if let Process::Down { .. } = self.nodes[node].process {
                 self.restart(node)?;
             }
         }
@@ -540,13 +554,19 @@ impl<'a> World<'a> {
 
     // --- Crashing and coming back -----------------------------------------
 
+    /// After a failed operation: whether that was the end of the process.
     fn crash_if_dead(&mut self, node: usize) -> bool {
-        let dead = self.nodes[node].disk.is_dead();
-        if dead {
-            self.stats.crashes_mid_write += 1;
+        let n = &self.nodes[node];
+        let dead = n.disk.is_dead();
+        // After a failed flush the store asks to be reopened. A process that
+        // cannot trust its own log might as well restart.
+        let must_reopen = matches!(&n.process, Process::Up(store) if store.must_reopen());
+        self.stats.crashes_mid_write += dead as u64;
+        self.stats.reopened_after_sync_failure += (must_reopen && !dead) as u64;
+        if dead || must_reopen {
             self.crash_if_up(node);
         }
-        dead
+        dead || must_reopen
     }
 
     fn crash_if_up(&mut self, node: usize) {
@@ -593,8 +613,8 @@ impl<'a> World<'a> {
         }
         let store = match open(disk, id, self.profile) {
             Ok(store) => store,
-            Err(_) if disk.is_dead() => {
-                self.stats.crashes_mid_write += 1;
+            Err(OpenError::Io(_)) if self.net.now() < self.profile.duration => {
+                // Died again, or a flush failed. Either way, try again later.
                 self.crash(node, true);
                 let delay = self.net.gen_range(1, self.profile.duration / 5);
                 self.after(delay, node, Action::Restart);

@@ -1,33 +1,26 @@
-//! Append-only segment writer with the length-last durability discipline
-//! (Task 2.2).
+//! Append-only segment writer.
 //!
-//! [`Writer::append`] commits a record in two fsync'd steps:
+//! [`Writer::append`] commits a record in two flushed steps:
 //!
-//! 1. write the record body (`op_type`, `lamport`, `tag`, `payload`) into the
-//!    segment, leaving the 4-byte length slot and the trailing CRC slot
-//!    untouched; **fsync**.
-//! 2. write the length prefix and the trailing CRC32C; **fsync**.
+//! 1. everything except the length: header, payload and CRC; **flush**.
+//! 2. the length; **flush**.
 //!
-//! A crash between the two steps leaves a record whose length/CRC slots were
-//! never committed. On the next [`Writer::open`] the recovery scan stops at
-//! the first record that does not decode cleanly and truncates the segment to
-//! the end of the last fully-committed record — so a torn tail never becomes a
-//! visible, false-valid record. (Distinguishing a torn tail from mid-log
-//! bit-rot is the stricter job of the Task 2.3 `recover` scan; here, anything
-//! past the last clean record is assumed torn because nothing validates
-//! after it.)
+//! So a non-zero length on disk proves that the rest of the record was there
+//! before it, which is what lets [`crate::reader`] tell an append that was
+//! interrupted from a record that was damaged later.
 //!
-//! I/O is abstracted behind [`BlockDev`] so tests can inject `ENOSPC` at an
-//! exact byte offset and assert that a failed `append` leaves no
-//! partially-corrupt state.
+//! For that to hold, the bytes after the last record must be clean before an
+//! append starts. A failed append may leave some behind; they are cut off,
+//! durably, before anything else is written.
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
-use merge_core::{crc32c, crc32c_append, Envelope};
+use merge_core::Envelope;
 
-use crate::segment::{encode, try_decode, MAX_PAYLOAD};
+use crate::reader::scan;
+use crate::segment::{encode, extend_checksum, split_records, MAX_PAYLOAD};
 
 /// Default rotation threshold; see [`Writer::is_full`].
 pub const DEFAULT_SEGMENT_CAP: u64 = 4 * 1024 * 1024;
@@ -95,49 +88,54 @@ pub struct Writer<D: BlockDev> {
     dev: D,
     /// End of the last fully-committed record; where the next one starts.
     cursor: u64,
-    /// CRC32C of the committed records.
-    crc: u32,
+    /// Checksum of the committed records.
+    checksum: u32,
     cap: u64,
     /// Set when a failed append may have left bytes past the cursor.
     leftovers: bool,
     /// Set when a flush fails. What reached the disk is then unknown, and a
     /// later flush can succeed without having written it, so nothing more is
-    /// accepted until the segment is reopened and rescanned.
+    /// accepted until the segment is reopened.
     failed: bool,
 }
 
 impl<D: BlockDev> Writer<D> {
-    /// Open a writer over `dev`, running the torn-tail recovery scan first:
-    /// the segment is truncated to the end of its last cleanly-decodable
-    /// record, and the write cursor is set there.
+    /// Open a writer over `dev`, scanning it first; see [`scan`].
     pub fn open(mut dev: D) -> io::Result<Self> {
-        let buf = dev.read_all()?;
-        let mut end = 0;
-        while let Ok((_, consumed)) = try_decode(&buf[end..]) {
-            end += consumed;
-        }
-        Self::resume(dev, &buf[..end])
+        let mut committed = dev.read_all()?;
+        scan(&mut committed, true, |_| {}).map_err(|corruption| {
+            let detail = format!("committed record damaged at byte {}", corruption.offset);
+            io::Error::new(io::ErrorKind::InvalidData, detail)
+        })?;
+        Self::resume(dev, &committed)
     }
 
     /// Open a writer over a segment that has already been scanned, whose
     /// committed records are `committed`. Anything after them is cut off.
     ///
-    /// Always flushes: the scan may have read a record that a dying process
-    /// had written but not flushed, and accepting it makes it committed.
+    /// Always writes the last record again. The scan may have read it from
+    /// the page cache only: the process that wrote it may have died before
+    /// flushing it, or have been told that the flush failed, after which
+    /// another flush alone would do nothing. Accepting it makes it committed,
+    /// so it has to be on disk.
     pub fn resume(mut dev: D, committed: &[u8]) -> io::Result<Self> {
         let cursor = committed.len() as u64;
         if dev.len()? > cursor {
             dev.truncate(cursor)?;
         }
-        dev.sync()?;
-        Ok(Writer {
+        let mut writer = Writer {
             dev,
             cursor,
-            crc: crc32c(committed),
+            checksum: split_records(committed).fold(0, extend_checksum),
             cap: DEFAULT_SEGMENT_CAP,
             leftovers: false,
             failed: false,
-        })
+        };
+        match split_records(committed).last() {
+            Some(last) => writer.write_record(cursor - last.len() as u64, last)?,
+            None => writer.flush()?,
+        }
+        Ok(writer)
     }
 
     /// Override the rotation size cap (mainly for tests).
@@ -151,58 +149,72 @@ impl<D: BlockDev> Writer<D> {
         self.cursor
     }
 
-    /// CRC32C of the committed records.
-    pub fn committed_crc(&self) -> u32 {
-        self.crc
+    /// Checksum of the committed records.
+    pub fn checksum(&self) -> u32 {
+        self.checksum
     }
 
     /// Whether the segment has reached its size cap, so that the caller
     /// should [`rotate`](Self::rotate) before the next append.
     pub fn is_full(&self) -> bool {
-        self.cursor >= self.cap
+        self.cursor > 0 && self.cursor >= self.cap
     }
 
-    /// Append one record, length-last: body + fsync, then length + CRC +
-    /// fsync. On an error the record is not committed and the cursor has not
-    /// moved. Running out of space is retryable; a failed flush is not (see
-    /// [`Writer`]'s `failed` flag), and every later append fails until the
-    /// segment is reopened.
+    /// Whether a flush has failed. See [`Self::append`].
+    pub fn has_failed(&self) -> bool {
+        self.failed
+    }
+
+    /// Append one record. On an error the record is not committed and the
+    /// cursor has not moved. Running out of space is retryable; a failed
+    /// flush is not (see [`Self::has_failed`]), and every later append fails
+    /// until the segment is reopened.
     pub fn append(&mut self, env: &Envelope) -> io::Result<()> {
-        if self.failed {
-            return Err(io::Error::other("an earlier flush failed; reopen the log"));
-        }
         let bytes = encode(env);
         if bytes.len() > MAX_PAYLOAD as usize {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "op exceeds 1 MiB"));
         }
-        if let Err(e) = self.write_record(&bytes) {
-            // Best effort. The next append overwrites whatever is left, and
-            // `rotate` insists on it being gone.
-            let _ = self.dev.truncate(self.cursor);
+        self.clean()?;
+        if let Err(e) = self.write_record(self.cursor, &bytes) {
             self.leftovers = true;
+            // Give the space back now if possible; `clean` insists later.
+            let _ = self.dev.truncate(self.cursor);
             return Err(e);
         }
-        self.leftovers = false;
-        self.crc = crc32c_append(self.crc, &bytes);
+        self.checksum = extend_checksum(self.checksum, &bytes);
         self.cursor += bytes.len() as u64;
         Ok(())
     }
 
-    fn write_record(&mut self, bytes: &[u8]) -> io::Result<()> {
-        let (start, end) = (self.cursor, self.cursor + bytes.len() as u64);
+    /// Makes sure that the segment holds whole records and nothing else,
+    /// durably.
+    pub fn clean(&mut self) -> io::Result<()> {
+        if self.failed {
+            return Err(io::Error::other("an earlier flush failed; reopen the log"));
+        }
+        if self.leftovers {
+            self.dev.truncate(self.cursor)?;
+            self.flush()?;
+            self.leftovers = false;
+        }
+        Ok(())
+    }
 
-        // Step 1: record body, leaving length + CRC slots uncommitted.
-        self.dev.write_at(start + 4, &bytes[4..bytes.len() - 4])?;
+    fn write_record(&mut self, start: u64, bytes: &[u8]) -> io::Result<()> {
+        let (length, rest) = bytes.split_at(4);
+        self.dev.write_at(start + 4, rest)?;
         self.flush()?;
-
-        // Step 2: length prefix and trailing CRC.
-        self.dev.write_at(start, &bytes[..4])?;
-        self.dev.write_at(end - 4, &bytes[bytes.len() - 4..])?;
+        self.dev.write_at(start, length)?;
         self.flush()
     }
 
     fn flush(&mut self) -> io::Result<()> {
         self.dev.sync().inspect_err(|_| self.failed = true)
+    }
+
+    /// Refuse everything from here on, as after a failed flush.
+    pub(crate) fn fail(&mut self) {
+        self.failed = true;
     }
 
     /// Consume this writer and hand back the underlying device (e.g. to start
@@ -211,18 +223,14 @@ impl<D: BlockDev> Writer<D> {
         self.dev
     }
 
-    /// Move on to a fresh (empty) device, for segment rotation. A closed
-    /// segment holds whole records and nothing else, durably.
+    /// Move on to a fresh device, for segment rotation. Call
+    /// [`Self::clean`] first.
     pub fn rotate(&mut self, mut fresh: D) -> io::Result<()> {
-        if self.leftovers {
-            self.dev.truncate(self.cursor)?;
-            self.flush()?;
-            self.leftovers = false;
-        }
+        debug_assert!(!self.leftovers);
         fresh.truncate(0)?;
         self.dev = fresh;
         self.cursor = 0;
-        self.crc = 0;
+        self.checksum = 0;
         Ok(())
     }
 }
@@ -230,6 +238,7 @@ impl<D: BlockDev> Writer<D> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::segment::try_decode;
     use merge_core::{Op, ReplicaId, Tag};
 
     fn tag(r: u64, c: u64) -> Tag {
@@ -247,31 +256,30 @@ mod tests {
         }
     }
 
-    /// In-memory [`BlockDev`]. `budget` caps total bytes accepted by
-    /// `write_at`; once exceeded, further writes fail with `ENOSPC` and the
-    /// device is left exactly as far as the budget allowed.
+    /// In-memory [`BlockDev`]. Growing past `budget` bytes
+    /// fails with `ENOSPC`, after writing as much as fits.
     struct MemDev {
         data: Vec<u8>,
-        written: u64,
         budget: u64,
         syncs_until_failure: Option<u32>,
+        truncate_fails: bool,
     }
 
     impl MemDev {
         fn new() -> Self {
             MemDev {
                 data: Vec::new(),
-                written: 0,
                 budget: u64::MAX,
                 syncs_until_failure: None,
+                truncate_fails: false,
             }
         }
         fn with_budget(budget: u64) -> Self {
             MemDev {
                 data: Vec::new(),
-                written: 0,
                 budget,
                 syncs_until_failure: None,
+                truncate_fails: false,
             }
         }
     }
@@ -279,21 +287,16 @@ mod tests {
     impl BlockDev for MemDev {
         fn write_at(&mut self, offset: u64, buf: &[u8]) -> io::Result<()> {
             let end = offset + buf.len() as u64;
-            if self.written + buf.len() as u64 > self.budget {
-                let allow = (self.budget.saturating_sub(self.written)) as usize;
-                let partial_end = offset as usize + allow;
-                if partial_end > self.data.len() {
-                    self.data.resize(partial_end, 0);
-                }
-                self.data[offset as usize..partial_end].copy_from_slice(&buf[..allow]);
-                self.written += allow as u64;
+            if end > self.budget {
+                let allow = self.budget.saturating_sub(offset) as usize;
+                self.data.resize(self.budget as usize, 0);
+                self.data[offset as usize..][..allow].copy_from_slice(&buf[..allow]);
                 return Err(io::Error::from_raw_os_error(28)); // ENOSPC
             }
             if end as usize > self.data.len() {
                 self.data.resize(end as usize, 0);
             }
             self.data[offset as usize..end as usize].copy_from_slice(buf);
-            self.written += buf.len() as u64;
             Ok(())
         }
         fn sync(&mut self) -> io::Result<()> {
@@ -310,6 +313,9 @@ mod tests {
             }
         }
         fn truncate(&mut self, len: u64) -> io::Result<()> {
+            if self.truncate_fails {
+                return Err(io::Error::from_raw_os_error(5));
+            }
             self.data.truncate(len as usize);
             Ok(())
         }
@@ -369,24 +375,47 @@ mod tests {
 
     #[test]
     fn crash_between_payload_and_len_recovers_clean() {
-        // Write two good records, then simulate a crash after step 1 of the
-        // third: its body lands on disk but the length prefix + CRC never do.
+        // Died before the first flush, with half of the third record written.
         let mut w = Writer::open(MemDev::new()).unwrap();
         w.append(&rec(1)).unwrap();
         w.append(&rec(2)).unwrap();
+        let (two, third) = (w.dev.data.clone(), encode(&rec(3)));
+        w.dev.write_at(two.len() as u64 + 4, &third[4..20]).unwrap();
 
-        let start = w.committed_len();
-        let bytes = encode(&rec(3));
-        let body = &bytes[4..bytes.len() - 4];
-        w.dev.write_at(start + 4, body).unwrap(); // step 1 only
-        w.dev.sync().unwrap();
+        let w = Writer::open(w.into_dev()).unwrap();
+        assert_eq!(w.dev.data, two, "torn tail truncated on open");
 
-        let dev = w.into_dev();
-        let mut w2 = Writer::open(dev).unwrap();
-        let buf = w2.dev.read_all().unwrap();
-        assert_eq!(decode_all(&buf), vec![rec(1), rec(2)]);
-        assert_eq!(w2.committed_len(), start);
-        assert_eq!(buf.len() as u64, start, "torn tail truncated on open");
+        // Died between the flushes, with all of it written but the length.
+        let mut dev = w.into_dev();
+        dev.write_at(two.len() as u64 + 4, &third[4..]).unwrap();
+        let w = Writer::open(dev).unwrap();
+        assert_eq!(w.dev.data, [two, third].concat(), "nothing is missing, so it counts");
+    }
+
+    #[test]
+    fn leftovers_never_end_up_next_to_a_new_record() {
+        // A long record fails half-way and cannot be cut off at once; then a
+        // short one succeeds.
+        let long = Envelope {
+            op: Op::SetReg {
+                node: tag(1, 1),
+                key: "k".into(),
+                val: "x".repeat(200),
+                ts: merge_core::Lamport(2),
+                replica: ReplicaId(1),
+            },
+            ..rec(2)
+        };
+        let mut w = Writer::open(MemDev::new()).unwrap();
+        w.append(&rec(1)).unwrap();
+        w.dev.budget = w.committed_len() + 150;
+        w.dev.truncate_fails = true;
+        assert!(w.append(&long).is_err());
+        w.dev.budget = u64::MAX;
+        assert!(w.append(&rec(2)).is_err(), "still cannot be cut off");
+        w.dev.truncate_fails = false;
+        w.append(&rec(2)).unwrap();
+        assert_eq!(w.dev.data, [encode(&rec(1)), encode(&rec(2))].concat());
     }
 
     #[test]
@@ -427,10 +456,10 @@ mod tests {
         assert!(!w.is_full());
         w.append(&rec(2)).unwrap();
         assert!(w.is_full());
-        assert_eq!(w.committed_crc(), crc32c(&w.dev.data));
+        assert_ne!(w.checksum(), 0);
 
         w.rotate(MemDev::new()).unwrap();
-        assert_eq!((w.committed_len(), w.committed_crc()), (0, 0));
+        assert_eq!((w.committed_len(), w.checksum()), (0, 0));
         assert!(!w.is_full());
     }
 }

@@ -44,8 +44,15 @@ pub struct FsDir {
 impl FsDir {
     /// Opens the directory at `path`, creating it if absent.
     pub fn open(path: impl AsRef<Path>) -> io::Result<Self> {
-        fs::create_dir_all(&path)?;
-        Ok(FsDir { path: path.as_ref().to_owned() })
+        let path = path.as_ref();
+        let missing = path.ancestors().take_while(|dir| !dir.exists()).count();
+        fs::create_dir_all(path)?;
+        // A new directory is only as durable as its entry in its parent.
+        for parent in path.ancestors().skip(1).take(missing) {
+            let parent = if parent.as_os_str().is_empty() { Path::new(".") } else { parent };
+            File::open(parent)?.sync_all()?;
+        }
+        Ok(FsDir { path: path.to_owned() })
     }
 }
 

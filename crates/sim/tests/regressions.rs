@@ -23,7 +23,7 @@ fn recovery_makes_durable_whatever_it_accepts() {
     let disk = SimDisk::new();
     let mut store = open(&disk);
     store.insert(None, 'a').unwrap();
-    disk.kill_after(4); // body, flush, length, CRC, then dies on the flush
+    disk.kill_after(3); // body, flush, length, then dies on the flush
     assert!(store.insert(None, 'b').is_err());
     disk.restart_process();
 
@@ -73,4 +73,24 @@ fn a_failed_append_leaves_nothing_in_a_closed_segment() {
     disk.damage_newest_snapshot();
     assert_eq!(text(&open(&disk)), "a");
     assert!(disk.list().unwrap().len() > 1);
+}
+
+/// The flush that commits a record fails, and the process restarts. The
+/// record is readable, but flushing again will not write it.
+#[test]
+fn recovery_does_not_trust_a_flush_that_failed_before() {
+    for failing in [1, 2] {
+        let disk = SimDisk::new();
+        let mut store = open(&disk);
+        store.insert(None, 'a').unwrap();
+        disk.fail_sync_after(failing - 1);
+        assert!(store.insert(None, 'b').is_err());
+        assert!(store.must_reopen());
+        assert!(store.insert(None, 'c').is_err());
+        disk.restart_process();
+
+        let accepted = text(&open(&disk));
+        disk.lose_power(|_| 0);
+        assert_eq!(text(&open(&disk)), accepted, "flush {failing}");
+    }
 }

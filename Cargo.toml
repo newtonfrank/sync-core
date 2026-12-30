@@ -19,3 +19,9 @@ publish = false
 [profile.dev]
 opt-level = 1
 debug = "line-tables-only"
+
+# The simulator's tests spend their time in these; assertions stay on.
+[profile.dev.package.merge-core]
+opt-level = 3
+[profile.dev.package.log-store]
+opt-level = 3

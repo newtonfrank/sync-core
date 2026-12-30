@@ -65,7 +65,7 @@ impl Core {
     /// Restores a replica from its log. Fails if the log is damaged.
     pub fn recover(id: u64, log: &[u8]) -> Result<Core, JsError> {
         let mut core = Core::new(id);
-        scan(log, false, |env| {
+        scan(&mut log.to_vec(), false, |env| {
             core.replica.integrate(env);
         })
         .map_err(|e| JsError::new(&format!("the log is damaged at byte {}", e.offset)))?;
@@ -120,7 +120,7 @@ impl Core {
     /// Takes in everything another local replica had in its log.
     pub fn absorb(&mut self, log: &[u8]) -> Result<Received, JsError> {
         let mut ops = Vec::new();
-        scan(log, false, |env| ops.push(env))
+        scan(&mut log.to_vec(), false, |env| ops.push(env))
             .map_err(|e| JsError::new(&format!("the log is damaged at byte {}", e.offset)))?;
         Ok(self.take_in(ops))
     }

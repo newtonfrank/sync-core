@@ -530,6 +530,35 @@ mod tests {
     }
 
     #[test]
+    fn an_op_refused_as_too_far_ahead_arrives_once_the_gap_closes() {
+        let (id, far) = (ReplicaId, POISON_WINDOW + 5);
+        let ins = |origin: u64, seq: u64, counter: u64| {
+            let tag = Tag { replica: id(origin), counter };
+            Envelope { origin: id(origin), seq, op: Op::Ins { tag, after: None, val: 'x' } }
+        };
+        // C is honestly that far ahead, because it has seen a long history.
+        let (mut b, mut c) = (Replica::new(id(2), []), Replica::new(id(3), []));
+        let history = [ins(1, 1, 10), ins(1, 2, far - 1)];
+        for env in history.iter().chain([&ins(3, 1, far)]) {
+            c.integrate(env.clone()).unwrap();
+        }
+        assert_eq!(b.offer(ins(3, 1, far)), Offered::Quarantined);
+        // Nothing is lost: B's ack says that it lacks the op, so C resends.
+        let mut rounds = 0;
+        while c.missing_from(&b.ack()).next().is_some() {
+            for env in c.missing_from(&b.ack()).cloned().collect::<Vec<_>>() {
+                b.offer(env);
+            }
+            while let Some(env) = b.next_ready() {
+                b.integrate(env);
+            }
+            rounds += 1;
+            assert!(rounds < 5, "stuck");
+        }
+        assert_eq!(b.doc().snapshot_bytes(), c.doc().snapshot_bytes());
+    }
+
+    #[test]
     fn forged_and_inconsistent_envelopes_are_quarantined() {
         let mut a = Replica::new(A, []);
         let ins = |origin, tag_owner, counter| Envelope {

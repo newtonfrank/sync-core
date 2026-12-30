@@ -1,14 +1,18 @@
 //! What must be true, whatever the schedule.
 //!
-//! The replicas are compared with each other *and* with a reference: a plain
-//! [`DocState`] fed every op that was ever committed, in one sorted pass, by
-//! code that knows nothing of networks, disks or acks. Agreement among the
-//! replicas alone would not notice them all losing the same edit.
+//! Agreement among the replicas would not notice them all losing the same
+//! edit, or all misunderstanding the same one. So they are also compared with
+//! two references, each given every op that was ever committed, in one sorted
+//! pass, knowing nothing of networks, disks or acks:
+//!
+//! - [`Model`], a second implementation of what the ops mean, which shares no
+//!   code with the first. It checks the text and attributes a reader sees.
+//! - A plain [`DocState`], which checks every remaining byte.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use merge_core::{converge, DocState, Envelope, Lamport, Replica, ReplicaId};
+use merge_core::{converge, DocState, Envelope, Lamport, Op, Replica, ReplicaId, Tag};
 
 /// A property that did not hold. Values are included so that a replay can be
 /// compared with the original byte for byte.
@@ -27,6 +31,8 @@ pub enum Violation {
     RefusedEditChangedState { replica: u64 },
     /// With the network healed, a replica still lacks ops.
     NotDelivered { replica: u64, has: u64, exist: u64 },
+    /// A replica does not show what the ops say it should.
+    WrongDocument { replica: u64, expected: String, actual: String },
     /// A replica's final state differs from the reference.
     Diverged { replica: u64, expected: String, actual: String },
     /// Replicas agree on content but not on bytes.
@@ -42,7 +48,8 @@ impl fmt::Display for Violation {
                 f,
                 "replica {replica} did not recover what it had committed\n  committed: {committed}\n  recovered: {recovered}"
             ),
-            Violation::Diverged { replica, expected, actual } => write!(
+            Violation::WrongDocument { replica, expected, actual }
+            | Violation::Diverged { replica, expected, actual } => write!(
                 f,
                 "replica {replica} diverged\n  expected: {expected}\n  actual:   {actual}"
             ),
@@ -88,6 +95,58 @@ pub fn check_recovery(before: &Replica, recovered: &Replica) -> Result<Option<En
     Ok(extra.into_iter().next())
 }
 
+/// What the document means, defined as simply as possible.
+///
+/// Ops are taken in `(time, author)` order, so by the time an insert comes up,
+/// everything inserted after the same element so far is older. The newest goes
+/// first, so its place is always directly after its parent: no tree, no
+/// sibling comparison, no compaction.
+#[derive(Default)]
+pub struct Model {
+    text: Vec<(Tag, char)>,
+    deleted: BTreeSet<Tag>,
+    attributes: BTreeMap<(Tag, String), String>,
+}
+
+impl Model {
+    pub fn of(ops_in_order: &[&Envelope]) -> Self {
+        let mut m = Model::default();
+        for env in ops_in_order {
+            match &env.op {
+                Op::Ins { tag, after, val } => {
+                    let place = after.map_or(0, |parent| {
+                        1 + m.text.iter().position(|(t, _)| *t == parent).expect("parents are older")
+                    });
+                    m.text.insert(place, (*tag, *val));
+                }
+                Op::Del { target, .. } => {
+                    m.deleted.insert(*target);
+                }
+                Op::SetReg { node, key, val, .. } => {
+                    m.attributes.insert((*node, key.clone()), val.clone());
+                }
+            }
+        }
+        m.text.retain(|(tag, _)| !m.deleted.contains(tag));
+        m
+    }
+
+    fn check(&self, r: &Replica) -> Result<(), Violation> {
+        let visible = r.doc().visible();
+        let attributes_match = self
+            .attributes
+            .iter()
+            .filter(|((node, _), _)| r.doc().is_live(*node))
+            .all(|((node, key), val)| r.doc().reg(*node, key) == Some(val));
+        if visible == self.text && attributes_match {
+            return Ok(());
+        }
+        let text: String = self.text.iter().map(|(_, c)| c).collect();
+        let expected = format!("{text:?} {:?}", self.attributes);
+        Err(Violation::WrongDocument { replica: r.id().0, expected, actual: describe(r.doc()) })
+    }
+}
+
 /// Every op ever committed, by whom and in what order.
 pub type Committed = BTreeMap<(ReplicaId, u64), Envelope>;
 
@@ -103,6 +162,11 @@ pub fn check_convergence(committed: &Committed, replicas: &[&Replica]) -> Result
 
     let mut ops: Vec<&Envelope> = committed.values().collect();
     ops.sort_by_key(|e| (e.lamport(), e.origin));
+    let model = Model::of(&ops);
+    for r in replicas {
+        model.check(r)?;
+    }
+
     let mut reference = DocState::new();
     for env in ops {
         reference.apply(env.op.clone());

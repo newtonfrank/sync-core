@@ -5,10 +5,19 @@
 //! real store, unaware that it is being simulated.
 //!
 //! What power loss does is modelled on what filesystems promise, which is
-//! little. For each file, every write since its last `sync` is independently
-//! kept, lost, or cut short, so a later write can survive an earlier one that
-//! did not. Creations and removals since the last directory `sync` survive
-//! only as a prefix.
+//! little. Every write since its file's last `sync` is independently kept,
+//! lost, or cut short, so a later one can survive an earlier one that did not.
+//! Every creation and removal since the last directory `sync` is
+//! independently kept or lost.
+//!
+//! A `sync` can also fail outright. As on Linux, the data it should have
+//! written then stays readable but will not be written by a later `sync`
+//! either, although that one succeeds. (Truncations are metadata, which
+//! filesystems journal separately: those stay pending.)
+//!
+//! Not modelled: a directory `sync` that fails, and a disk that lies about
+//! either kind (except as [`Bug::LyingDisk`]). There is no defence against
+//! those at this level.
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -95,6 +104,8 @@ struct Inner {
     /// Operations left before the process dies.
     fuse: Option<u64>,
     dead: bool,
+    /// File `sync`s left before one fails.
+    syncs_until_failure: Option<u64>,
     sync_is_a_lie: bool,
 }
 
@@ -141,6 +152,16 @@ impl SimDisk {
         self.0.borrow_mut().fuse = Some(operations);
     }
 
+    /// Let `syncs` more file syncs succeed, and the one after fail.
+    pub fn fail_sync_after(&self, syncs: u64) {
+        self.0.borrow_mut().syncs_until_failure = Some(syncs);
+    }
+
+    /// Undo a [`Self::fail_sync_after`] that has not happened yet.
+    pub fn sync_works_again(&self) {
+        self.0.borrow_mut().syncs_until_failure = None;
+    }
+
     /// Whether the process has died.
     pub fn is_dead(&self) -> bool {
         self.0.borrow().dead
@@ -170,9 +191,10 @@ impl SimDisk {
         d.dead = false;
         d.fuse = None;
 
-        let keep = pick(d.unsynced_names.len() as u64 + 1) as usize;
-        for change in d.unsynced_names.drain(..).take(keep) {
-            change.apply(&mut d.durable_names);
+        for change in d.unsynced_names.drain(..) {
+            if pick(2) == 1 {
+                change.apply(&mut d.durable_names);
+            }
         }
         d.names = d.durable_names.clone();
 
@@ -208,6 +230,32 @@ impl SimDisk {
             }
         }
         true
+    }
+
+    /// Flip one bit in one file, chosen among those whose name `chosen`
+    /// accepts. Returns the file's name, the byte's offset and its old value.
+    pub fn flip_a_bit(
+        &self,
+        chosen: impl Fn(&str) -> bool,
+        mut pick: impl FnMut(u64) -> u64,
+    ) -> Option<(String, usize, u8)> {
+        let d = &mut *self.0.borrow_mut();
+        let candidates: Vec<(String, FileId)> = d
+            .names
+            .iter()
+            .filter(|(name, id)| chosen(name) && !d.files[id].durable.is_empty())
+            .map(|(name, id)| (name.clone(), *id))
+            .collect();
+        if candidates.is_empty() {
+            return None;
+        }
+        let (name, id) = candidates[pick(candidates.len() as u64) as usize].clone();
+        let file = d.files.get_mut(&id).expect("named files exist");
+        let at = pick(file.durable.len() as u64) as usize;
+        let old = file.durable[at];
+        file.durable[at] ^= 1 << pick(8);
+        file.live = file.durable.clone();
+        Some((name, at, old))
     }
 
     /// Total bytes in all files.
@@ -297,9 +345,18 @@ impl BlockDev for SimFileDev {
         let d = &mut *self.disk.0.borrow_mut();
         d.step()?;
         if !d.sync_is_a_lie {
+            let fails = d.syncs_until_failure == Some(0);
+            d.syncs_until_failure = d.syncs_until_failure.and_then(|n| n.checked_sub(1));
             let file = d.files.get_mut(&self.id).expect("open files exist");
-            file.durable = file.live.clone();
-            file.unsynced.clear();
+            let unsynced = std::mem::take(&mut file.unsynced);
+            if fails {
+                let is_metadata = |change: &Change| matches!(change, Change::Truncate(_));
+                file.unsynced = unsynced.into_iter().filter(is_metadata).collect();
+                return Err(io::Error::from_raw_os_error(5)); // EIO
+            }
+            for change in unsynced {
+                change.apply(&mut file.durable);
+            }
         }
         Ok(())
     }
@@ -365,5 +422,19 @@ mod tests {
         assert!(disk.is_dead());
         assert!(f.write_at(5, b"6").is_err());
         assert_eq!(f.read_all().unwrap(), b"abc45", "the write it died in went through");
+    }
+
+    #[test]
+    fn a_failed_sync_loses_the_data_even_if_the_next_one_succeeds() {
+        let disk = SimDisk::new();
+        let mut f = disk.open("f").unwrap();
+        disk.sync().unwrap();
+        f.write_at(0, b"lost").unwrap();
+        disk.fail_sync_after(0);
+        assert!(f.sync().is_err());
+        f.sync().unwrap();
+        assert_eq!(f.read_all().unwrap(), b"lost");
+        disk.lose_power(|_| 0);
+        assert_eq!(disk.read("f").unwrap(), b"");
     }
 }

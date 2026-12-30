@@ -90,6 +90,12 @@ fn sim_enospc() {
 }
 
 #[test]
+fn sim_failed_fsync() {
+    let stats = all_pass(14, Profile { sync_failures: 5, checkpoints: 6, ..Profile::calm() });
+    assert!(stats.reopened_after_sync_failure > SEEDS, "{stats:?}");
+}
+
+#[test]
 fn sim_torn_snapshot() {
     let stats =
         all_pass(10, Profile { kills: 4, checkpoints: 12, snapshot_rot: true, ..Profile::calm() });
