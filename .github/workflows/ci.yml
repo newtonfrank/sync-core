@@ -55,5 +55,5 @@ jobs:
         working-directory: web
       - run: node node_modules/@playwright/test/cli.js install --with-deps ${{ matrix.browser }}
         working-directory: web
-      - run: npm run e2e -- --project ${{ matrix.browser }}
+      - run: npm run e2e -- --project=${{ matrix.browser }}
         working-directory: web

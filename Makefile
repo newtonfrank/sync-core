@@ -13,7 +13,7 @@ up: wasm web-deps relay
 # Two tabs part, edit and converge; then the relay is killed under them.
 demo: wasm web-deps relay
 	$(WEB) node node_modules/@playwright/test/cli.js install chromium
-	$(WEB) npm run --silent e2e -- --project chromium twotab
+	$(WEB) npm run --silent e2e -- --project=chromium twotab
 
 # make sim [COUNT=n] [BASE=n] [BUG=lying-disk|eager-gc|no-resend]
 COUNT ?= 10000
@@ -45,7 +45,7 @@ test-web: wasm web-deps relay
 	$(WEB) npm run --silent typecheck
 	$(WEB) npm run --silent unit
 	$(WEB) node node_modules/@playwright/test/cli.js install chromium
-	$(WEB) npm run --silent e2e -- --project chromium
+	$(WEB) npm run --silent e2e -- --project=chromium
 
 lint:
 	cargo clippy --workspace --all-targets -- -D warnings
