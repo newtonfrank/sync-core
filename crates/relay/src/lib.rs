@@ -54,12 +54,19 @@ pub async fn serve(listener: TcpListener) {
 
 async fn client(stream: TcpStream, id: u64, rooms: Rooms) {
     let _ = stream.set_nodelay(true);
-    let mut room = String::new();
+    // Joining happens during the handshake, so that a client that sees its
+    // connection open already gets what the others send.
+    let mut joined = None;
     #[allow(clippy::result_large_err)] // the signature is the library's
     let route = |request: &Request, response: Response| -> Result<Response, ErrorResponse> {
         match request.uri().path().strip_prefix("/doc/") {
             Some(name) if !name.is_empty() && name.len() <= MAX_NAME => {
-                room = name.to_owned();
+                let mut rooms = rooms.lock().unwrap();
+                let peers =
+                    rooms.entry(name.to_owned()).or_insert_with(|| broadcast::channel(QUEUE).0);
+                // Subscribed under the lock, or a client leaving at this
+                // moment could find the room empty and remove it.
+                joined = Some((name.to_owned(), peers.clone(), peers.subscribe()));
                 Ok(response)
             }
             _ => {
@@ -76,14 +83,12 @@ async fn client(stream: TcpStream, id: u64, rooms: Rooms) {
     };
     let accepted =
         tokio_tungstenite::accept_hdr_async_with_config(stream, route, Some(config)).await;
-    let Ok(socket) = accepted else { return };
-
-    let peers = {
-        let mut rooms = rooms.lock().unwrap();
-        rooms.entry(room.clone()).or_insert_with(|| broadcast::channel(QUEUE).0).clone()
-    };
-    let inbox = peers.subscribe();
-    let _ = relay(socket, id, &peers, inbox).await;
+    let Some((room, peers, inbox)) = joined else { return };
+    if let Ok(socket) = accepted {
+        let _ = relay(socket, id, &peers, inbox).await;
+    } else {
+        drop(inbox);
+    }
 
     // The receiver is gone by now; the last one out removes the room.
     let mut rooms = rooms.lock().unwrap();

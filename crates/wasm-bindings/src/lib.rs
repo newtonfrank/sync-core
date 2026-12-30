@@ -64,12 +64,7 @@ impl Core {
 
     /// Restores a replica from its log. Fails if the log is damaged.
     pub fn recover(id: u64, log: &[u8]) -> Result<Core, JsError> {
-        let mut core = Core::new(id);
-        scan(&mut log.to_vec(), false, |env| {
-            core.replica.integrate(env);
-        })
-        .map_err(|e| JsError::new(&format!("the log is damaged at byte {}", e.offset)))?;
-        Ok(core)
+        recover(id, log).map_err(|e| JsError::new(&e))
     }
 
     /// Replaces `remove` characters at `index` with `insert`.
@@ -96,7 +91,11 @@ impl Core {
         match wire::decode(frame).map_err(|e| JsError::new(&format!("bad frame: {e:?}")))? {
             Msg::Ops(ops) => Ok(self.take_in(ops)),
             Msg::Ack(ack) => {
-                let missing: Vec<Envelope> = self.replica.missing_from(&ack).cloned().collect();
+                let mut missing: Vec<Envelope> =
+                    self.replica.missing_from(&ack).cloned().collect();
+                // Oldest first: a peer refuses ops too far ahead of what it
+                // has, so the first batch must be one that it can take.
+                missing.sort_by_key(Envelope::lamport);
                 let ahead = self.replica.lacks_something_in(&ack);
                 let received = Received {
                     peer: Some(ack.from.0),
@@ -117,14 +116,6 @@ impl Core {
         }
     }
 
-    /// Takes in everything another local replica had in its log.
-    pub fn absorb(&mut self, log: &[u8]) -> Result<Received, JsError> {
-        let mut ops = Vec::new();
-        scan(&mut log.to_vec(), false, |env| ops.push(env))
-            .map_err(|e| JsError::new(&format!("the log is damaged at byte {}", e.offset)))?;
-        Ok(self.take_in(ops))
-    }
-
     /// The frame that tells peers what this replica has.
     pub fn ack(&self) -> Vec<u8> {
         let mut ack = self.replica.ack();
@@ -142,16 +133,6 @@ impl Core {
     #[wasm_bindgen(js_name = exportState)]
     pub fn export_state(&self) -> Vec<u8> {
         self.replica.doc().snapshot_bytes()
-    }
-
-    /// The whole log, rebuilt from memory.
-    #[wasm_bindgen(js_name = exportLog)]
-    pub fn export_log(&self) -> Vec<u8> {
-        // Ordered so that everything comes after what it depends on.
-        let everything = merge_core::Ack { seen: Default::default(), ..self.replica.ack() };
-        let mut ops: Vec<Envelope> = self.replica.missing_from(&everything).cloned().collect();
-        ops.sort_by_key(|e| (e.lamport(), e.origin));
-        records(&ops)
     }
 
     /// Number of ops this replica has.
@@ -185,6 +166,14 @@ impl Core {
     }
 }
 
+fn recover(id: u64, log: &[u8]) -> Result<Core, String> {
+    let mut core = Core::new(id);
+    let mut complete = true;
+    scan(&mut log.to_vec(), false, |env| complete &= core.replica.integrate(env).is_some())
+        .map_err(|e| format!("the log is damaged at byte {}", e.offset))?;
+    if complete { Ok(core) } else { Err("the log has records missing".into()) }
+}
+
 fn records(ops: &[Envelope]) -> Vec<u8> {
     ops.iter().flat_map(encode).collect()
 }
@@ -209,11 +198,9 @@ mod tests {
         assert_eq!(a.export_state(), b.export_state());
 
         let log = [first.records, second.records].concat();
-        for log in [log, a.export_log()] {
-            let restored = Core::recover(1, &log).ok().unwrap();
-            assert_eq!(restored.export_state(), a.export_state());
-            assert_eq!(restored.size(), a.size());
-        }
+        let restored = Core::recover(1, &log).ok().unwrap();
+        assert_eq!(restored.export_state(), a.export_state());
+        assert_eq!(restored.size(), a.size());
     }
 
     #[test]
@@ -231,19 +218,32 @@ mod tests {
     }
 
     #[test]
+    fn a_log_with_a_record_missing_is_refused() {
+        let mut a = Core::new(1);
+        a.splice(0, 0, "a");
+        let second = a.splice(1, 0, "b").records;
+        assert!(recover(1, &second).is_err());
+    }
+
+    /// Otherwise a batch could consist of nothing but ops that the peer has
+    /// to refuse for being too far ahead, and so would every one after it.
+    #[test]
+    fn a_reply_starts_with_the_oldest_ops() {
+        let (mut early, mut late, reader) = (Core::new(2), Core::new(1), Core::new(3));
+        send(&early.splice(0, 0, &"x".repeat(REPLY_LIMIT)), &mut late);
+        late.splice(0, 0, "y");
+        let reply = late.apply_ops(&reader.ack()).ok().unwrap().reply.unwrap();
+        let Ok(Msg::Ops(ops)) = wire::decode(&reply) else { panic!("not ops") };
+        assert_eq!(ops.len(), REPLY_LIMIT);
+        assert!(ops.iter().all(|e| e.origin == ReplicaId(2)));
+        assert!(ops.is_sorted_by_key(|e| e.lamport()));
+    }
+
+    #[test]
     fn out_of_range_splices_are_clamped() {
         let mut a = Core::new(1);
         a.splice(99, 99, "ab");
         a.splice(1, usize::MAX, "");
         assert_eq!(a.text(), "a");
-    }
-
-    #[test]
-    fn another_replicas_log_can_be_absorbed() {
-        let (mut a, mut b) = (Core::new(1), Core::new(2));
-        let log = a.splice(0, 0, "abc").records;
-        assert_eq!(b.absorb(&log).ok().unwrap().authors.len(), 3);
-        assert_eq!(b.absorb(&log).ok().unwrap().authors.len(), 0);
-        assert_eq!(b.text(), "abc");
     }
 }

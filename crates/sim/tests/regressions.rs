@@ -94,3 +94,30 @@ fn recovery_does_not_trust_a_flush_that_failed_before() {
         assert_eq!(text(&open(&disk)), accepted, "flush {failing}");
     }
 }
+
+/// As above, for a snapshot: its flush fails, and the process dies before it
+/// can clean up. The next one finds a snapshot that looks fine.
+#[test]
+fn recovery_does_not_trust_a_snapshot_whose_flush_failed() {
+    for failing in 0..2 {
+        for died_after in 0..12 {
+            let disk = SimDisk::new();
+            let mut store = open(&disk);
+            store.insert(None, 'a').unwrap();
+            disk.fail_sync_after(failing);
+            disk.kill_after(died_after);
+            let _ = store.checkpoint();
+            disk.restart_process();
+            disk.sync_works_again();
+
+            let mut store = open(&disk);
+            store.insert(None, 'b').unwrap();
+            store.checkpoint().unwrap();
+            disk.lose_power(|_| 0);
+            disk.damage_newest_snapshot();
+            let what = format!("flush {failing} failed, died after {died_after}");
+            let store = Store::open(disk, A, [A]).unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert_eq!(text(&store), "ba", "{what}");
+        }
+    }
+}

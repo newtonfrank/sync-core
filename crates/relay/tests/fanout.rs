@@ -60,6 +60,23 @@ async fn one_client_leaving_does_not_disturb_the_rest() {
     assert_eq!(next(&mut a).await, Some(vec![2]));
 }
 
+/// Someone joins just as the last client leaves. Whoever comes next must end
+/// up in the same room as they did.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn joining_while_the_room_empties_does_not_split_it() {
+    let url = start().await;
+    for round in 0..400 {
+        let doc = format!("room-{round}");
+        let mut last = join(&url, &doc).await;
+        let leave = tokio::spawn(async move { last.close(None).await });
+        let mut b = join(&url, &doc).await;
+        leave.await.unwrap().unwrap();
+        let mut c = join(&url, &doc).await;
+        c.send(Message::Binary(vec![7])).await.unwrap();
+        assert_eq!(next(&mut b).await, Some(vec![7]), "round {round}");
+    }
+}
+
 #[tokio::test]
 async fn other_paths_are_refused() {
     let url = start().await;

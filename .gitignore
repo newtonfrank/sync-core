@@ -22,3 +22,7 @@ node_modules/
 
 # macOS AppleDouble files (non-APFS volumes)
 ._*
+web/node_modules/
+web/src/core/
+web/test-results/
+web/playwright-report/

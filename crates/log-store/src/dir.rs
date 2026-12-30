@@ -44,16 +44,26 @@ pub struct FsDir {
 impl FsDir {
     /// Opens the directory at `path`, creating it if absent.
     pub fn open(path: impl AsRef<Path>) -> io::Result<Self> {
-        let path = path.as_ref();
-        let missing = path.ancestors().take_while(|dir| !dir.exists()).count();
-        fs::create_dir_all(path)?;
-        // A new directory is only as durable as its entry in its parent.
-        for parent in path.ancestors().skip(1).take(missing) {
-            let parent = if parent.as_os_str().is_empty() { Path::new(".") } else { parent };
-            File::open(parent)?.sync_all()?;
-        }
-        Ok(FsDir { path: path.to_owned() })
+        create_durably(path.as_ref())?;
+        Ok(FsDir { path: path.as_ref().to_owned() })
     }
+}
+
+/// Like [`fs::create_dir_all`], but a directory that exists afterwards still
+/// does after a power loss: a new one is only as durable as its entry in its
+/// parent.
+fn create_durably(path: &Path) -> io::Result<()> {
+    if path.as_os_str().is_empty() || path.is_dir() {
+        return Ok(());
+    }
+    let parent = path.parent().unwrap_or(Path::new(""));
+    create_durably(parent)?;
+    fs::create_dir(path)?;
+    let parent = if parent.as_os_str().is_empty() { Path::new(".") } else { parent };
+    File::open(parent).and_then(|dir| dir.sync_all()).inspect_err(|_| {
+        // Otherwise the next attempt would find it and take it for durable.
+        let _ = fs::remove_dir(path);
+    })
 }
 
 impl Dir for FsDir {
@@ -115,6 +125,17 @@ pub(crate) mod testing {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0.path);
         }
+    }
+
+    #[test]
+    fn missing_parents_are_created() {
+        let dir = TempDir::new("parents");
+        let nested = dir.0.path.join("a/b/c");
+        for _ in 0..2 {
+            FsDir::open(&nested).unwrap().write("x", b"y").unwrap();
+        }
+        assert_eq!(fs::read(nested.join("x")).unwrap(), b"y");
+        assert!(FsDir::open(nested.join("x")).is_err(), "a file is in the way");
     }
 
     #[test]

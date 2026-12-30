@@ -23,8 +23,16 @@
 //! | non-zero | bad      | corruption: the rest was flushed before the length |
 //!
 //! Anywhere else, a bad record is corruption. One damaged byte is therefore
-//! always noticed. What can still pass for a torn tail is damage that hits
-//! the last record twice, once zeroing its length.
+//! always noticed, and so is a damaged stretch within a segment.
+//!
+//! What this cannot notice is damage that leaves no bad record behind: whole
+//! records gone without a trace, or the last one with its length zeroed *and*
+//! something else wrong. The gap in an author's sequence numbers gives most
+//! such cases away in [`crate::Store::open`], but not the loss of the last
+//! op an author made. It takes a disk that loses data it has flushed.
+//!
+//! In the other direction, a torn record whose text contains the bytes of an
+//! intact one looks like damage. That errs on the side of refusing to open.
 
 use merge_core::Envelope;
 
@@ -136,6 +144,14 @@ mod tests {
             assert!(outcome.is_err() || outcome == repaired, "bit {bit}: {outcome:?}");
             assert!(run(&bad, false).is_err(), "bit {bit} of a closed segment");
         }
+    }
+
+    #[test]
+    fn a_zeroed_stretch_before_intact_records_is_not_a_torn_tail() {
+        let one = encode(&rec(1)).len();
+        let mut bad = records(1..=3);
+        bad[one..one + 20].fill(0);
+        assert_eq!(run(&bad, true), Err(Corruption { offset: one as u64 }));
     }
 
     #[test]

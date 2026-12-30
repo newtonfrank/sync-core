@@ -39,11 +39,14 @@ pub enum OpenError {
     WrongReplica(ReplicaId),
 }
 
-/// Why a local edit was refused. Either way, nothing has changed.
+/// Why a local edit was refused. The document has not changed.
 #[derive(Debug)]
 pub enum EditError {
     Mint(MintError),
-    /// The log could not take it, most likely because the disk is full.
+    /// The log could not take it. If the disk is full, trying again later is
+    /// fine. If [`Store::must_reopen`] says so, a flush failed, and whether
+    /// the edit reached the disk is unknown until the store is reopened: look
+    /// at the document then before repeating the edit.
     Io(io::Error),
 }
 
