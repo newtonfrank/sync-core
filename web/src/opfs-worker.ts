@@ -9,6 +9,21 @@
 // The header holds two copies of the length, written in turn, each followed
 // by its complement. An update cut short spoils one copy, the older one.
 
+// TypeScript only declares these for projects that contain nothing but workers.
+interface FileSystemSyncAccessHandle {
+  read(into: ArrayBufferView, options: { at: number }): number;
+  write(from: ArrayBufferView, options: { at: number }): number;
+  truncate(size: number): void;
+  getSize(): number;
+  flush(): void;
+  close(): void;
+}
+declare global {
+  interface FileSystemFileHandle {
+    createSyncAccessHandle(): Promise<FileSystemSyncAccessHandle>;
+  }
+}
+
 export type Request =
   | { do: "probe" }
   | { do: "list"; doc: string }

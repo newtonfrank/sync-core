@@ -13,3 +13,10 @@ path = "src/lib.rs"
 
 [dependencies]
 merge-core = { path = "../merge-core" }
+
+[dev-dependencies]
+bench = { path = "../../bench" }
+
+[[bench]]
+name = "recover"
+harness = false

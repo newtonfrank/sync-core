@@ -9,11 +9,11 @@
   "properties": {
     "metric": {
       "type": "string",
-      "description": "Name of the measured quantity, e.g. \"merge_p99_latency\" or \"recover_1gb_wall_time\"."
+      "description": "Name of the measured quantity, e.g. \"merge_p99\" or \"recover_1gb\"."
     },
     "value": {
       "type": "number",
-      "description": "Measured value in `unit`. 0 is a valid placeholder before real measurement exists."
+      "description": "Measured value in `unit`. Three significant digits."
     },
     "unit": {
       "type": "string",
@@ -25,7 +25,7 @@
     },
     "harness": {
       "type": "string",
-      "description": "Tool that produced the measurement, e.g. \"criterion\" or \"placeholder\"."
+      "description": "What was run, precisely enough to judge the number."
     },
     "threshold": {
       "type": "number",
@@ -33,7 +33,7 @@
     },
     "pass": {
       "type": "boolean",
-      "description": "Whether `value` clears `threshold`. False until a real measurement exists."
+      "description": "Whether `value` clears `threshold`. Decided before `value` is rounded."
     }
   }
 }

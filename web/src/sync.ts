@@ -51,6 +51,9 @@ export class Session {
   private ackTimer: ReturnType<typeof setTimeout> | undefined;
   /** Settles when everything so far is stored. */
   private stored: Promise<void> = Promise.resolve();
+  /** Records waiting for the write in progress to finish. */
+  private waiting: Uint8Array[] = [];
+  private writes = 0;
 
   private constructor(
     readonly id: bigint,
@@ -77,6 +80,11 @@ export class Session {
     return this.core.text();
   }
 
+  /** Whether there are edits that closing the tab now would lose. */
+  get saving(): boolean {
+    return this.writes > 0;
+  }
+
   /** The canonical bytes of the state, for comparing replicas. */
   get state(): Uint8Array {
     return this.core.exportState();
@@ -100,6 +108,7 @@ export class Session {
   disconnect() {
     clearTimeout(this.retryTimer);
     this.link = "disconnected";
+    this.peers.clear();
     this.socket?.close();
     this.socket = undefined;
     this.on.status();
@@ -122,6 +131,7 @@ export class Session {
     socket.onclose = () => {
       if (this.socket !== socket) return;
       this.link = "connecting";
+      this.peers.clear();
       const wait = Math.min(5_000, 250 * 2 ** this.retry++) * (0.5 + Math.random() / 2);
       this.retryTimer = setTimeout(() => this.connect(), wait);
       this.on.status();
@@ -160,8 +170,21 @@ export class Session {
     this.on.status();
   }
 
+  /**
+   * Flushing takes longer than a keystroke. So whatever comes in during one
+   * write goes into the next together, and the log is never more than two
+   * writes behind, however fast the typing.
+   */
   private store(records: Uint8Array) {
-    this.stored = this.stored.then(() => this.log.append(records));
+    this.waiting.push(records);
+    if (this.waiting.length > 1) return;
+    this.writes += 1;
+    this.stored = this.stored.then(async () => {
+      const batch = new Blob(this.waiting as Uint8Array<ArrayBuffer>[]);
+      this.waiting = [];
+      await this.log.append(new Uint8Array(await batch.arrayBuffer()));
+      this.writes -= 1;
+    });
     this.stored.catch((error: Error) => {
       if (this.failure) return;
       this.failure = error.message;

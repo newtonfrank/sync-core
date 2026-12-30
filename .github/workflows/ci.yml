@@ -5,41 +5,55 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  # clean-machine: builds and tests the workspace from a bare GitHub-hosted
-  # runner image with no cached toolchain — proves `rust-toolchain.toml`
-  # alone is sufficient to reproduce the pinned 1.83 toolchain and that
-  # `cargo build --workspace` / `cargo test --workspace` are green with
-  # nothing pre-installed beyond the base image.
+  # Builds from a runner with no Rust on it, to prove that
+  # rust-toolchain.toml says all there is to say. The tests include 1,000
+  # simulated schedules, and more for each kind of fault.
   clean-machine:
-    name: clean-machine (build + test)
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Remove any pre-installed Rust toolchain
+      - uses: actions/checkout@v4
+      - name: Remove the preinstalled Rust
         run: rm -rf "$HOME/.cargo" "$HOME/.rustup"
-
       - name: Install rustup
         run: |
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: Install the pinned toolchain
+        run: rustup show && rustup component add clippy
+      - run: make lint
+      - run: make test-rust
+      - run: make bench-merge
 
-      - name: Install pinned toolchain (from rust-toolchain.toml)
-        run: rustup show
-
-      - name: cargo build --workspace
-        run: cargo build --workspace --all-targets
-
-      - name: cargo test --workspace
-        run: cargo test --workspace
-
-      - name: make bench-merge (schema smoke test)
-        run: make bench-merge
-
-      - name: make bench-recover (schema smoke test)
-        run: make bench-recover
+  browsers:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        browser: [chromium, firefox, webkit]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: browsers-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+      - run: make wasm web-deps relay
+      - run: npm run typecheck
+        working-directory: web
+      - run: npm run unit
+        working-directory: web
+      - run: node node_modules/@playwright/test/cli.js install --with-deps ${{ matrix.browser }}
+        working-directory: web
+      - run: npm run e2e -- --project ${{ matrix.browser }}
+        working-directory: web

@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light dark" />
+    <title>sync-core: a shared document</title>
+    <link rel="icon" href="/icon.svg" type="image/svg+xml" />
+    <link rel="stylesheet" href="/src/style.css" />
+    <script type="module" src="/src/main.ts"></script>
+  </head>
+  <body>
+    <header>
+      <h1>sync-core</h1>
+      <p id="status" role="status">Opening the document</p>
+      <div class="actions">
+        <button id="link" type="button" disabled>Disconnect</button>
+        <a id="another" target="_blank" rel="opener">Open in another tab</a>
+      </div>
+    </header>
+
+    <main>
+      <p id="problem" role="alert" hidden></p>
+      <label id="name" for="text">Shared document</label>
+      <textarea id="text" disabled autocomplete="off"></textarea>
+    </main>
+
+    <section class="recorder" aria-labelledby="recorder-title">
+      <div class="about">
+        <h2 id="recorder-title">Edits in the last minute</h2>
+        <p>
+          One pen per replica. A pen that this tab cannot hear is lifted off the paper; its edits
+          arrive together once it can.
+        </p>
+      </div>
+      <div class="paper">
+        <canvas id="chart" aria-hidden="true"></canvas>
+        <ul id="pens"></ul>
+      </div>
+    </section>
+  </body>
+</html>

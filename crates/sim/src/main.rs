@@ -5,14 +5,16 @@ use std::process::ExitCode;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
+use bench::{Gate, Measurement};
 use sim::{run, seed_at, Bug, Outcome, Profile, Stats};
 
 const USAGE: &str = "usage:
-  sim run [--count N] [--base N] [--jobs N] [--bug NAME]
+  sim run [--count N] [--base N] [--jobs N] [--bug NAME] [--record]
   sim replay --seed HEX [--bug NAME] [--trace]
 
   --base   which sequence of seeds to play (default 0)
-  --bug    break something on purpose: lying-disk, eager-gc or no-resend";
+  --bug    break something on purpose: lying-disk, eager-gc or no-resend
+  --record store the pass rate for the table in the README";
 
 struct Args {
     command: String,
@@ -22,6 +24,7 @@ struct Args {
     seed: Option<u128>,
     bug: Option<Bug>,
     trace: bool,
+    record: bool,
 }
 
 fn parse() -> Result<Args, String> {
@@ -34,10 +37,15 @@ fn parse() -> Result<Args, String> {
         seed: None,
         bug: None,
         trace: false,
+        record: false,
     };
     while let Some(flag) = words.next() {
         if flag == "--trace" {
             args.trace = true;
+            continue;
+        }
+        if flag == "--record" {
+            args.record = true;
             continue;
         }
         let value = words.next().ok_or(format!("{flag} needs a value"))?;
@@ -100,6 +108,16 @@ fn soak(args: &Args) -> ExitCode {
         }
     });
     let (stats, passed, bad) = results.into_inner().unwrap();
+
+    if args.record {
+        let played = passed + bad.is_some() as u64;
+        let harness = format!(
+            "{played} seeds; {} crashes, {} of them in the middle of a disk operation, and {} lost messages",
+            stats.crashes, stats.crashes_mid_write, stats.dropped
+        );
+        let rate = 100.0 * passed as f64 / played as f64;
+        Measurement::new("sim_pass_rate", rate, "%", Gate::AtLeast, 100.0, harness).record();
+    }
 
     if let Some((n, outcome)) = bad {
         println!("FAILED at seed {} of {}", n + 1, args.count);

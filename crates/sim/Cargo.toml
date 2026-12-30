@@ -12,6 +12,7 @@ name = "sim"
 path = "src/lib.rs"
 
 [dependencies]
+bench = { path = "../../bench" }
 log-store = { path = "../log-store" }
 merge-core = { path = "../merge-core" }
 # ChaCha8 over `SmallRng` (which the plan names): a fixed 32-byte seed with

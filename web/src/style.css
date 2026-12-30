@@ -1,0 +1,208 @@
+/* A strip chart recorder: green-ruled paper, one ink per pen. The chart is
+   the only loud thing on the page. */
+
+@import "@fontsource/b612/400.css";
+@import "@fontsource/b612/700.css";
+
+:root {
+  color-scheme: light dark;
+
+  --desk: #c9d3cd;
+  --sheet: #fbfdfb;
+  --paper: #dcebdd;
+  --rule: #b3cfb8;
+  --text: #14231c;
+  --quiet: #3d5247;
+  --pen-1: #1f4fb4;
+  --pen-2: #b3261e;
+  --pen-3: #6b3fa0;
+  --pen-4: #8a4b00;
+
+  @media (prefers-color-scheme: dark) {
+    --desk: #1b2a26;
+    --sheet: #22332e;
+    --paper: #14211d;
+    --rule: #2b4339;
+    --text: #e3eee7;
+    --quiet: #a9beb2;
+    --pen-1: #8db4ff;
+    --pen-2: #ff9a8f;
+    --pen-3: #cda8f5;
+    --pen-4: #f0b45f;
+  }
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  min-block-size: 100dvb;
+  display: grid;
+  grid-template-rows: auto 1fr auto;
+  background: var(--desk);
+  color: var(--text);
+  font: 400 1rem/1.5 B612, "Segoe UI", system-ui, sans-serif;
+}
+
+header,
+main,
+.about {
+  inline-size: 100%;
+  max-inline-size: 60rem;
+  margin-inline: auto;
+  padding-inline: clamp(1rem, 4vw, 2rem);
+}
+
+header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem 1.5rem;
+  padding-block: 1.25rem;
+}
+
+h1 {
+  margin: 0;
+  font-size: 1.25rem;
+  line-height: 1.2;
+}
+
+#status {
+  margin: 0;
+  flex: 1 1 18rem;
+}
+
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem 1.25rem;
+}
+
+button {
+  font: inherit;
+  /* Wide enough for either label, so that nothing moves when it changes. */
+  min-inline-size: 8.5rem;
+  min-block-size: 2.75rem;
+  padding-inline: 1rem;
+  color: var(--sheet);
+  background: var(--text);
+  border: 1px solid transparent;
+  border-radius: 3px;
+  cursor: pointer;
+}
+
+button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+a {
+  color: inherit;
+  text-underline-offset: 0.2em;
+  padding-block: 0.6rem;
+}
+
+:where(button, a, textarea):focus-visible {
+  outline: 3px solid var(--pen-1);
+  outline-offset: 2px;
+}
+
+main {
+  display: grid;
+  grid-template-rows: auto auto 1fr;
+  padding-block-end: 2rem;
+}
+
+#problem {
+  margin: 0 0 1rem;
+  padding: 0.75rem 1rem;
+  background: var(--sheet);
+  border-inline-start: 6px solid var(--pen-2);
+}
+
+label {
+  font-weight: 700;
+  margin-block-end: 0.5rem;
+}
+
+textarea {
+  min-block-size: 14rem;
+  inline-size: 100%;
+  padding: 1.25rem;
+  font: inherit;
+  font-size: 1.125rem;
+  line-height: 1.6;
+  color: inherit;
+  background: var(--sheet);
+  border: 0;
+  border-radius: 3px;
+  resize: vertical;
+}
+
+.recorder {
+  background: var(--paper);
+  padding-block: 1.25rem 0;
+}
+
+h2 {
+  margin: 0;
+  font-size: 1rem;
+}
+
+.about p {
+  margin: 0.25rem 0 1rem;
+  max-inline-size: 65ch;
+  color: var(--quiet);
+}
+
+/* The canvas draws beneath the labels; one lane is one list item high. */
+.paper {
+  --lane: 4.5rem;
+  position: relative;
+  min-block-size: calc(2 * var(--lane));
+}
+
+#chart {
+  position: absolute;
+  inset: 0;
+  inline-size: 100%;
+  block-size: 100%;
+}
+
+#pens {
+  position: relative;
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  max-inline-size: 60rem;
+  margin-inline: auto;
+  padding-inline: clamp(1rem, 4vw, 2rem);
+}
+
+#pens li {
+  block-size: var(--lane);
+  padding-block-start: 0.35rem;
+  line-height: 1.3;
+  color: var(--ink);
+}
+
+#pens strong,
+#pens span {
+  background: var(--paper);
+}
+
+#pens span {
+  margin-inline-start: 0.6em;
+  color: var(--quiet);
+}
+
+@media (forced-colors: active) {
+  button {
+    border-color: ButtonText;
+  }
+}

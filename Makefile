@@ -1,39 +1,61 @@
-.PHONY: up demo sim replay bench-merge bench-recover test
+# Everything here works from a fresh clone with rustup and Node 20 or later.
 
-# up: one-command bring-up of the local dev environment (relay + web app).
-# Stubbed in Milestone 0; wired for real in Milestone 5/7.
-up:
-	@echo "make up: not implemented yet (lands with the relay + web app, Milestone 5)."
+.PHONY: up demo sim replay bench-merge bench-recover slo test test-rust test-web lint wasm web-deps relay
 
-# demo: headless two-tab partition/heal demo script.
-# Stubbed in Milestone 0; wired for real in Milestone 5.
-demo:
-	@echo "make demo: not implemented yet (lands with the two-tab convergence demo, Milestone 5)."
+WEB = cd web &&
+SIM = cargo run --quiet --release -p sim --
 
-# sim: run the deterministic simulation harness over N seeds.
-# Stubbed in Milestone 0; wired for real in Milestone 3.
+# The relay and the web app, until Ctrl-C.
+up: wasm web-deps relay
+	@echo "Open http://localhost:5173 in two tabs."
+	@trap 'kill 0' INT TERM EXIT; target/release/relay & $(WEB) npm run --silent dev
+
+# Two tabs part, edit and converge; then the relay is killed under them.
+demo: wasm web-deps relay
+	$(WEB) node node_modules/@playwright/test/cli.js install chromium
+	$(WEB) npm run --silent e2e -- --project chromium twotab
+
+# make sim [COUNT=n] [BASE=n] [BUG=lying-disk|eager-gc|no-resend]
+COUNT ?= 10000
+BASE ?= 0
 sim:
-	@echo "make sim: not implemented yet (lands with the sim harness, Milestone 3)."
+	@$(SIM) run --count $(COUNT) --base $(BASE) $(if $(BUG),--bug $(BUG),--record)
 
-# replay: replay a single seed produced by `make sim`.
-# Usage: make replay SEED=0xdeadbeef
-# Stubbed in Milestone 0; wired for real in Milestone 3.
+# make replay SEED=0x... [BUG=name] [TRACE=1]
 replay:
-	@echo "make replay: not implemented yet (lands with the sim harness, Milestone 3). SEED=$(SEED)"
+	@$(SIM) replay --seed $(SEED) $(if $(BUG),--bug $(BUG)) $(if $(TRACE),--trace)
 
-# bench-merge: criterion bench of merge-core p99 latency over a 10k-op
-# history. Gate: p99 < 2 ms/op. Stubbed in Milestone 0 — prints the JSON
-# envelope with a value=0 / pass=false placeholder; real numbers land in
-# Milestone 6.
 bench-merge:
-	@bash bench/report.sh merge_p99_latency 0 ms placeholder 2.0 false
+	cargo bench -p merge-core --bench merge
 
-# bench-recover: measure recover() wall time for a 1 GB log.
-# Gate: < 5 s. Stubbed in Milestone 0 — prints the JSON envelope with a
-# value=0 / pass=false placeholder; real numbers land in Milestone 6.
+# Needs 1 GB of disk and 2 GB of memory.
 bench-recover:
-	@bash bench/report.sh recover_1gb_wall_time 0 s placeholder 5.0 false
+	cargo bench -p log-store --bench recover
 
-# test: run the full Rust workspace test suite.
-test:
+# Measures everything and rewrites the table in the README.
+slo: sim bench-merge bench-recover
+	cargo run --quiet --release -p bench
+
+test: test-rust test-web
+
+test-rust:
 	cargo test --workspace
+
+test-web: wasm web-deps relay
+	$(WEB) npm run --silent typecheck
+	$(WEB) npm run --silent unit
+	$(WEB) node node_modules/@playwright/test/cli.js install chromium
+	$(WEB) npm run --silent e2e -- --project chromium
+
+lint:
+	cargo clippy --workspace --all-targets -- -D warnings
+
+wasm:
+	sh web/build-wasm.sh
+
+relay:
+	cargo build --release -p relay
+
+# Without links, so that it also works on filesystems that have none.
+web-deps:
+	$(WEB) npm ci --no-bin-links --no-audit --no-fund

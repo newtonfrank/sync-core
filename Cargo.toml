@@ -6,6 +6,7 @@ members = [
     "crates/sim",
     "crates/relay",
     "crates/wasm-bindings",
+    "bench",
 ]
 
 [workspace.package]

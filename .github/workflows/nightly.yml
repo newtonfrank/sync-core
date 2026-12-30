@@ -1,0 +1,26 @@
+name: Nightly
+
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  soak:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # The usual 10,000 seeds, and as many that no run has played before.
+      - run: make sim
+      - run: make sim BASE=${{ github.run_id }}
+
+  measure:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: make slo
+      - name: Every target met
+        run: "! grep -l '\"pass\":false' bench/results/*.json"
