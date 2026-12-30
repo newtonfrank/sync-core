@@ -98,6 +98,8 @@ pub struct Writer<D: BlockDev> {
     /// CRC32C of the committed records.
     crc: u32,
     cap: u64,
+    /// Set when a failed append may have left bytes past the cursor.
+    leftovers: bool,
     /// Set when a flush fails. What reached the disk is then unknown, and a
     /// later flush can succeed without having written it, so nothing more is
     /// accepted until the segment is reopened and rescanned.
@@ -119,17 +121,21 @@ impl<D: BlockDev> Writer<D> {
 
     /// Open a writer over a segment that has already been scanned, whose
     /// committed records are `committed`. Anything after them is cut off.
+    ///
+    /// Always flushes: the scan may have read a record that a dying process
+    /// had written but not flushed, and accepting it makes it committed.
     pub fn resume(mut dev: D, committed: &[u8]) -> io::Result<Self> {
         let cursor = committed.len() as u64;
         if dev.len()? > cursor {
             dev.truncate(cursor)?;
-            dev.sync()?;
         }
+        dev.sync()?;
         Ok(Writer {
             dev,
             cursor,
             crc: crc32c(committed),
             cap: DEFAULT_SEGMENT_CAP,
+            leftovers: false,
             failed: false,
         })
     }
@@ -170,11 +176,13 @@ impl<D: BlockDev> Writer<D> {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "op exceeds 1 MiB"));
         }
         if let Err(e) = self.write_record(&bytes) {
-            // Best effort. If this fails too, the leftover bytes are cut off
-            // by the next append or by recovery.
+            // Best effort. The next append overwrites whatever is left, and
+            // `rotate` insists on it being gone.
             let _ = self.dev.truncate(self.cursor);
+            self.leftovers = true;
             return Err(e);
         }
+        self.leftovers = false;
         self.crc = crc32c_append(self.crc, &bytes);
         self.cursor += bytes.len() as u64;
         Ok(())
@@ -203,8 +211,14 @@ impl<D: BlockDev> Writer<D> {
         self.dev
     }
 
-    /// Move on to a fresh (empty) device, for segment rotation.
+    /// Move on to a fresh (empty) device, for segment rotation. A closed
+    /// segment holds whole records and nothing else, durably.
     pub fn rotate(&mut self, mut fresh: D) -> io::Result<()> {
+        if self.leftovers {
+            self.dev.truncate(self.cursor)?;
+            self.flush()?;
+            self.leftovers = false;
+        }
         fresh.truncate(0)?;
         self.dev = fresh;
         self.cursor = 0;

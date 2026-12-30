@@ -17,6 +17,10 @@
 //! - **partition** — [`Network::partition`] holds every message between two
 //!   nodes until the window elapses (or [`Network::heal`] is called), then
 //!   releases the whole backlog into normal delivery.
+//!
+//! The network also carries its user's timers ([`Network::set_timer`]), so
+//! that deliveries and everything else happen on one virtual clock, in one
+//! order.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -60,6 +64,15 @@ pub struct Delivery<P> {
 enum NetEvent<P> {
     Deliver { from: NodeId, to: NodeId, payload: P },
     LiftPartition { pair: (NodeId, NodeId) },
+    Timer { token: u64 },
+}
+
+/// Something the network's user has to react to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Occurrence<P> {
+    Delivered(Delivery<P>),
+    /// A timer set with [`Network::set_timer`] went off.
+    Timer(u64),
 }
 
 impl<P> Event for NetEvent<P> {
@@ -67,6 +80,7 @@ impl<P> Event for NetEvent<P> {
         match self {
             NetEvent::Deliver { .. } => "deliver",
             NetEvent::LiftPartition { .. } => "lift_partition",
+            NetEvent::Timer { .. } => "timer",
         }
     }
 }
@@ -147,20 +161,50 @@ impl<P: Clone> Network<P> {
         }
     }
 
-    /// Drive the scheduler to quiescence, recording every delivery.
-    pub fn run(&mut self) {
-        while let Some(ev) = self.sim.next_event() {
-            match ev {
+    /// Replace the fault rates for messages sent from now on.
+    pub fn set_faults(&mut self, faults: Faults) {
+        self.faults = faults;
+    }
+
+    /// Have [`Self::next_occurrence`] return `Timer(token)` after `delay`.
+    pub fn set_timer(&mut self, delay: u64, token: u64) {
+        self.sim.schedule(delay, NetEvent::Timer { token });
+    }
+
+    /// Current virtual time.
+    pub fn now(&self) -> u64 {
+        self.sim.now()
+    }
+
+    /// A uniform random number in `lo..hi`, from the run's one PRNG.
+    pub fn gen_range(&mut self, lo: u64, hi: u64) -> u64 {
+        self.sim.gen_range(lo, hi)
+    }
+
+    /// Advance to the next delivery or timer; `None` when nothing is left.
+    pub fn next_occurrence(&mut self) -> Option<Occurrence<P>> {
+        loop {
+            match self.sim.next_event()? {
                 NetEvent::Deliver { from, to, payload } => {
                     let vtime = self.sim.now();
-                    self.delivered.push(Delivery { from, to, payload, vtime });
+                    return Some(Occurrence::Delivered(Delivery { from, to, payload, vtime }));
                 }
+                NetEvent::Timer { token } => return Some(Occurrence::Timer(token)),
                 NetEvent::LiftPartition { pair } => self.lift(pair),
             }
         }
     }
 
-    /// Every message delivered so far, in delivery order.
+    /// Drive the scheduler to quiescence, recording every delivery.
+    pub fn run(&mut self) {
+        while let Some(occurrence) = self.next_occurrence() {
+            if let Occurrence::Delivered(delivery) = occurrence {
+                self.delivered.push(delivery);
+            }
+        }
+    }
+
+    /// Every message delivered by [`Self::run`], in delivery order.
     pub fn delivered(&self) -> &[Delivery<P>] {
         &self.delivered
     }

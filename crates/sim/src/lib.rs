@@ -1,13 +1,20 @@
-//! sim: deterministic simulation harness.
+//! sim: deterministic simulation of whole replicas under fault injection.
 //!
-//! Single-threaded virtual-time scheduler with a seeded PRNG, injectable
-//! network faults (partition/reorder/dup/drop), and process-kill/disk-full
-//! injectors, asserting byte-identical convergence and crash recovery.
-//! Stubbed in Milestone 0; implemented in Milestone 3. The `make sim` /
-//! `make replay` entrypoint (`src/main.rs`) is added alongside it.
+//! [`run`] takes a 16-byte seed and plays out one schedule: several real
+//! [`log_store::Store`]s editing one document over a faulty [`Network`] on
+//! faulty [`SimDisk`]s, then healing, then being checked against each other
+//! and against a reference (see [`properties`]). Everything random comes from
+//! the seed and nothing else varies, so a failing seed is a complete bug
+//! report.
 
+pub mod faults;
 pub mod network;
+pub mod properties;
 pub mod scheduler;
+pub mod world;
 
-pub use network::{Delivery, Faults, Network, NodeId};
+pub use faults::{Bug, SimDisk};
+pub use network::{Delivery, Faults, Network, NodeId, Occurrence};
+pub use properties::Violation;
 pub use scheduler::{Event, Sim, Step};
+pub use world::{run, seed_at, Outcome, Profile, Stats, TraceEvent};

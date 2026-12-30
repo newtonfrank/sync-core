@@ -22,7 +22,7 @@ use merge_core::{crc32c, Ack, Envelope, MintError, Offered, Replica, ReplicaId, 
 use crate::dir::{file_name, generations, Dir};
 use crate::reader::scan;
 use crate::snapshot::{load_newest_valid, persist, Manifest};
-use crate::writer::{Writer, DEFAULT_SEGMENT_CAP};
+use crate::writer::{BlockDev, Writer, DEFAULT_SEGMENT_CAP};
 
 /// Why a store could not be opened.
 #[derive(Debug)]
@@ -114,6 +114,11 @@ impl<D: Dir> Store<D> {
         let (mut replica, newest) = match snapshot {
             Some(s) => {
                 let m = s.manifest;
+                // As with the log's tail: this may have been written but not
+                // flushed, and from here on it is relied upon.
+                for extension in ["snap", "manifest"] {
+                    dir.open(&file_name(m.snapshot_id, extension))?.sync()?;
+                }
                 (s.value, Some(Generation { id: m.snapshot_id, tail_segment: m.tail_segment }))
             }
             None => (Replica::new(id, members.iter().copied()), None),
