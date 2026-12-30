@@ -11,7 +11,7 @@
 // relay that forgets everything, all in the same way.
 
 import init, { Core, type Received } from "./core/wasm_bindings.js";
-import { openStorages, type Log, type Storage } from "./store";
+import { DamagedLog, openStorages, type Log, type Storage } from "./store";
 
 const ACK_AFTER_CHANGE = 150;
 const ACK_WHEN_IDLE = 2_000;
@@ -56,8 +56,8 @@ export class Session {
   /** Records waiting for the write in progress to finish. */
   private waiting: Uint8Array[] = [];
   private writes = 0;
-  /** Logs of closed tabs that hold nothing new. */
-  private readonly adopted = new Set<bigint>();
+  /** The size of each closed tab's log when it was last taken in. */
+  private readonly adopted = new Map<bigint, number>();
   private adopting = false;
 
   private constructor(
@@ -171,7 +171,8 @@ export class Session {
     let received: Received;
     try {
       received = this.core.applyOps(frame);
-    } catch {
+    } catch (error) {
+      if (error instanceof WebAssembly.RuntimeError) this.fail(error);
       return; // not something this version understands
     }
     const { records, authors, peer, behind, ahead, converged, reply } = received;
@@ -206,40 +207,48 @@ export class Session {
   private async adopt() {
     if (this.adopting) return;
     this.adopting = true;
-    try {
-      for (const storage of this.storages) {
+    for (const storage of this.storages) {
+      try {
         for (const id of await storage.list(this.doc)) {
           if (id !== this.id && !this.failure) await this.adoptOne(storage, id);
         }
+      } catch (error) {
+        console.warn("cannot look for logs of closed tabs now:", error);
       }
-    } catch (error) {
-      console.error("cannot look for logs of closed tabs:", error);
-    } finally {
-      this.adopting = false;
     }
+    this.adopting = false;
+  }
+
+  private absorb(id: bigint, log: Uint8Array) {
+    let received: Received;
+    try {
+      received = this.core.absorb(log);
+    } catch (error) {
+      if (error instanceof WebAssembly.RuntimeError) this.fail(error);
+      else this.unreadable.add(id);
+      return;
+    }
+    const { records, authors } = received;
+    received.free();
+    if (records.length > 0) for (const peer of this.peers.values()) peer.same = false;
+    this.took(records, authors);
   }
 
   private async adoptOne(storage: Storage, id: bigint) {
     const release = await lock(this.doc, id, 0);
-    if (!release) {
-      this.adopted.delete(id); // in use, so it may grow
-      return;
-    }
+    if (!release) return;
     try {
-      if (this.adopted.has(id) || this.unreadable.has(id)) return;
       const log = await storage.open(this.doc, id);
       try {
-        const received = this.core.absorb(await log.read());
-        const { records, authors } = received;
-        received.free();
-        this.took(records, authors);
-        this.adopted.add(id);
+        if (this.adopted.get(id) !== log.size) this.absorb(id, await log.read());
+        this.adopted.set(id, log.size);
       } finally {
         await log.close();
       }
     } catch (error) {
-      console.error(`the log of replica ${id} cannot be read:`, error);
-      this.unreadable.add(id);
+      // Unless it is damaged, the next look may have more luck.
+      if (error instanceof DamagedLog) this.unreadable.add(id);
+      else console.warn(`the log of replica ${id} cannot be read now:`, error);
     } finally {
       release();
       this.on.status();
@@ -262,11 +271,14 @@ export class Session {
       this.writes -= 1;
       this.on.status();
     });
-    this.stored.catch((error: Error) => {
-      if (this.failure) return;
-      this.failure = error.message;
-      this.disconnect();
-    });
+    this.stored.catch((error: Error) => this.fail(error));
+  }
+
+  /** From here on, what is in memory and what is stored may differ. */
+  private fail(error: Error) {
+    if (this.failure) return;
+    this.failure = error.message;
+    this.disconnect();
   }
 
   private sendOnceStored(frame: Uint8Array) {
@@ -323,8 +335,9 @@ async function claimReplica(doc: string, storage: Storage) {
       sessionStorage.setItem(remembered, id.toString());
       return { id, core, log, unreadable };
     } catch (error) {
+      if (error instanceof WebAssembly.RuntimeError) throw error;
       console.error(`replica ${id} of "${doc}" cannot be opened:`, error);
-      unreadable.add(id);
+      if (log || error instanceof DamagedLog) unreadable.add(id);
       await log?.close();
       release();
     }

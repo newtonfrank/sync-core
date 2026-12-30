@@ -111,6 +111,30 @@ for (const [which, at] of [["older", 0], ["newer", 8]] as const) {
   });
 }
 
+/** The first bytes of a log, as they are on disk. */
+const header = (page: Page, id: string) =>
+  page.evaluate(async ([doc, name]) => {
+    let dir = await navigator.storage.getDirectory();
+    for (const name of ["sync-core", `doc-${encodeURIComponent(doc!)}`]) dir = await dir.getDirectoryHandle(name);
+    const file = await (await dir.getFileHandle(`${name}.log`)).getFile();
+    return [...new Uint8Array(await file.slice(0, 16).arrayBuffer())];
+  }, [DOC, id.padStart(16, "0")]);
+
+test("a length of which only some bytes were written does not count", async ({ page }) => {
+  const records = Array.from({ length: 300 }, (_, i) => i % 251);
+  await blank(page);
+  await append(page, "opfs", "8", []);
+  await append(page, "opfs", "7", [records.slice(0, 200), records.slice(200)]);
+  await blank(page);
+  const [empty, full] = [await header(page, "8"), await header(page, "7")];
+  // Copy 1 went from 0 to 300; of that, one byte of each half arrived.
+  const torn = empty.slice(8);
+  for (const i of [1, 5]) torn[i] = full[8 + i]!;
+  await tamper(page, [{ at: 8, bytes: torn }]);
+  await blank(page);
+  expect((await read(page, "opfs", "7")).bytes).toEqual(records);
+});
+
 test("a log whose header is beyond repair is refused", async ({ page }) => {
   await blank(page);
   await append(page, "opfs", "7", [[1, 2]]);

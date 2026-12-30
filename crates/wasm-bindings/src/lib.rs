@@ -186,13 +186,14 @@ impl Core {
     }
 
     fn take_in(&mut self, ops: Vec<Envelope>) -> Received {
+        let mut taken = Vec::new();
         for env in ops {
             self.replica.offer(env);
-        }
-        let mut taken = Vec::new();
-        while let Some(env) = self.replica.next_ready() {
-            self.replica.integrate(env.clone());
-            taken.push(env);
+            // At once: whether the next op is too far ahead depends on it.
+            while let Some(env) = self.replica.next_ready() {
+                self.replica.integrate(env.clone());
+                taken.push(env);
+            }
         }
         Received {
             records: records(&taken),
@@ -218,6 +219,7 @@ fn records(ops: &[Envelope]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use merge_core::Op;
 
     /// Two cores, everything `from` makes going straight to `to`.
     fn send(change: &Change, to: &mut Core) {
@@ -293,6 +295,20 @@ mod tests {
             reader.apply_ops(&reply).ok().unwrap();
         }
         assert_eq!(a.export_state(), reader.export_state());
+    }
+
+    /// Each op is close enough to the one before it, but not to an empty
+    /// document.
+    #[test]
+    fn a_log_that_spans_a_long_time_is_absorbed_whole() {
+        let op = |seq: u64, time: u64| {
+            let tag = Tag { replica: ReplicaId(1), counter: time };
+            Envelope { origin: ReplicaId(1), seq, op: Op::Ins { tag, after: None, val: 'x' } }
+        };
+        let log = records(&[op(1, 900_000), op(2, 1_800_000), op(3, 2_700_000)]);
+        let mut b = Core::new(2);
+        assert_eq!(b.absorb(&log).ok().unwrap().authors.len(), 3);
+        assert_eq!(b.text(), "xxx");
     }
 
     #[test]

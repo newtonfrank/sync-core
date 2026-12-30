@@ -7,7 +7,12 @@
 
 import type { Reply, Request } from "./opfs-worker";
 
+/** The log itself is broken; trying again will not help. */
+export class DamagedLog extends Error {}
+
 export interface Log {
+  /** Grows with every append. */
+  readonly size: number;
   /** Everything appended so far. */
   read(): Promise<Uint8Array>;
   /** Resolves once `records` will survive a crash: all of them or none. */
@@ -63,7 +68,7 @@ class OpfsStorage implements Storage {
     worker.onmessage = ({ data }: MessageEvent<Reply>) => this.waiting.shift()?.(data);
     worker.onerror = (event) => {
       const error = event.message || "the storage worker failed to start";
-      for (const settle of this.waiting.splice(0)) settle({ error });
+      for (const settle of this.waiting.splice(0)) settle({ error, damaged: false });
     };
   }
 
@@ -82,9 +87,10 @@ class OpfsStorage implements Storage {
   /** Requests are answered in order. */
   private call(request: Request): Promise<unknown> {
     return new Promise((resolve, reject) => {
-      this.waiting.push((reply) =>
-        "error" in reply ? reject(new Error(reply.error)) : resolve(reply.value),
-      );
+      this.waiting.push((reply) => {
+        if (!("error" in reply)) resolve(reply.value);
+        else reject(reply.damaged ? new DamagedLog(reply.error) : new Error(reply.error));
+      });
       this.worker.postMessage(request);
     });
   }
@@ -96,10 +102,16 @@ class OpfsStorage implements Storage {
 
   async open(doc: string, replica: bigint): Promise<Log> {
     const name = nameOf(replica);
-    await this.call({ do: "open", doc, name });
+    let size = (await this.call({ do: "open", doc, name })) as number;
     return {
+      get size() {
+        return size;
+      },
       read: () => this.call({ do: "read", doc, name }) as Promise<Uint8Array>,
-      append: async (records) => void (await this.call({ do: "append", doc, name, records })),
+      append: async (records) => {
+        await this.call({ do: "append", doc, name, records });
+        size += records.length;
+      },
       close: async () => void (await this.call({ do: "close", doc, name })),
     };
   }
@@ -137,6 +149,9 @@ class IdbStorage implements Storage {
     await this.write(LOGS, true, [doc, name]);
     let next = await result(this.db.transaction(CHUNKS).objectStore(CHUNKS).count(chunks));
     return {
+      get size() {
+        return next;
+      },
       read: async () => {
         const store = this.db.transaction(CHUNKS).objectStore(CHUNKS);
         const parts = (await result(store.getAll(chunks))) as Uint8Array<ArrayBuffer>[];

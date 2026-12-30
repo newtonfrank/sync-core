@@ -7,7 +7,7 @@
 // length in force and the unfinished append beyond it, invisible.
 //
 // The header holds two copies of the length, written in turn, each followed
-// by its complement. An update cut short, or damage, spoils one copy.
+// by a checksum of it. An update cut short, or damage, spoils one copy.
 
 // TypeScript only declares these for projects that contain nothing but workers.
 interface FileSystemSyncAccessHandle {
@@ -30,14 +30,25 @@ export type Request =
   | { do: "open" | "read" | "close"; doc: string; name: string }
   | { do: "append"; doc: string; name: string; records: Uint8Array };
 
-export type Reply = { value: unknown } | { error: string };
+export type Reply = { value: unknown } | { error: string; damaged: boolean };
+
+class Damaged extends Error {}
+
+/** Mixes all bits of the length into each of the checksum's, so that no
+ * combination of old and new bytes passes for a length. */
+function checksum(length: number): number {
+  let h = length ^ 0x9e3779b9;
+  h = Math.imul(h ^ (h >>> 16), 0x85ebca6b);
+  h = Math.imul(h ^ (h >>> 13), 0xc2b2ae35);
+  return (h ^ (h >>> 16)) >>> 0;
+}
 
 const HEADER = 16;
 
 class LogFile {
   /** Which of the two copies is current. */
   private copy = 0;
-  private length = 0;
+  length = 0;
   private failed = false;
 
   constructor(private file: FileSystemSyncAccessHandle) {
@@ -46,7 +57,7 @@ class LogFile {
     const present = file.getSize() - HEADER;
     const copies = [0, 1].map((copy) => {
       const length = header.getUint32(copy * 8, true);
-      return header.getUint32(copy * 8 + 4, true) === ~length >>> 0 ? length : -1;
+      return header.getUint32(copy * 8 + 4, true) === checksum(length) ? length : -1;
     }) as [number, number];
     const longest = Math.max(...copies);
 
@@ -59,7 +70,7 @@ class LogFile {
       this.commit(0);
       return;
     }
-    if (longest < 0 || longest > present) throw new Error("the log's header is damaged");
+    if (longest < 0 || longest > present) throw new Damaged("the log's header is damaged");
     this.copy = copies[1] > copies[0] ? 1 : 0;
     if (Math.min(...copies) >= 0) {
       // Whatever lies beyond is an append that never finished.
@@ -100,7 +111,7 @@ class LogFile {
     const copy = 1 - this.copy;
     const bytes = new DataView(new ArrayBuffer(8));
     bytes.setUint32(0, length, true);
-    bytes.setUint32(4, ~length >>> 0, true);
+    bytes.setUint32(4, checksum(length), true);
     if (this.file.write(bytes, { at: copy * 8 }) !== 8) throw new Error("the disk is full");
     this.file.flush();
     this.copy = copy;
@@ -150,12 +161,13 @@ async function handle(request: Request): Promise<unknown> {
       const files = await folder(request.doc);
       const file = await access(await files.getFileHandle(`${request.name}.log`, { create: true }));
       try {
-        logs.set(keyOf(request), new LogFile(file));
+        const log = new LogFile(file);
+        logs.set(keyOf(request), log);
+        return log.length;
       } catch (error) {
         file.close();
         throw error;
       }
-      return;
     }
     case "read":
       return logs.get(keyOf(request))!.read();
@@ -176,7 +188,8 @@ self.onmessage = ({ data }: MessageEvent<Request>) => {
     try {
       reply = { value: await handle(data) };
     } catch (error) {
-      reply = { error: String((error as Error)?.message ?? error) };
+      const damaged = error instanceof Damaged;
+      reply = { error: String((error as Error)?.message ?? error), damaged };
     }
     self.postMessage(reply);
   });

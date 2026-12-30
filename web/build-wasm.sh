@@ -5,9 +5,19 @@ set -e
 cd "$(dirname "$0")/.."
 version=$(sed -n '/^name = "wasm-bindgen"$/{n;s/version = "\(.*\)"/\1/p;}' Cargo.lock)
 cli=target/tools/bin/wasm-bindgen
-if [ "$("$cli" --version 2>/dev/null)" != "wasm-bindgen $version" ]; then
-  cargo install wasm-bindgen-cli --version "$version" --locked --root target/tools
+case "$("$cli" --version 2>/dev/null)" in
+  "wasm-bindgen $version" | "wasm-bindgen $version "*) ;;
+  *) cargo install wasm-bindgen-cli --version "$version" --locked --root target/tools ;;
+esac
+
+target=wasm32-unknown-unknown
+out="${CARGO_TARGET_DIR:-target}/$target/release"
+wasm="$out/wasm_bindings.wasm"
+cargo build --release --target $target -p wasm-bindings
+# On ExFAT drives, macOS can lose what the linker wrote once it leaves the
+# cache. The file is then all zeros, which cargo does not notice.
+if [ "$(head -c 4 "$wasm" | tr -d '\0')" != asm ]; then
+  rm -f "$wasm" "$out/deps/wasm_bindings.wasm"
+  cargo build --release --target $target -p wasm-bindings
 fi
-cargo build --release --target wasm32-unknown-unknown -p wasm-bindings
-"$cli" --target web --out-dir web/src/core \
-  "${CARGO_TARGET_DIR:-target}/wasm32-unknown-unknown/release/wasm_bindings.wasm"
+"$cli" --target web --out-dir web/src/core "$wasm"

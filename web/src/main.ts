@@ -66,7 +66,7 @@ function start(session: Session) {
   }
 
   function edit() {
-    if (composing) return;
+    if (composing) return report(); // not saved until it is done
     const { index, remove, insert } = spliceBetween(before, field.value, field.selectionStart);
     before = field.value;
     session.splice(index, remove, insert);
@@ -85,7 +85,7 @@ function start(session: Session) {
   // --- The rest ---
 
   addEventListener("beforeunload", (event) => {
-    if (session.saving && session.failure === undefined) event.preventDefault();
+    if ((session.saving || field.value !== before) && session.failure === undefined) event.preventDefault();
   });
 
   link.disabled = false;
@@ -100,7 +100,7 @@ function start(session: Session) {
   let calm: ReturnType<typeof setTimeout> | undefined;
   function saveNote(): string {
     if (session.failure !== undefined) return "not saved";
-    if (session.saving) {
+    if (session.saving || field.value !== before) {
       unsaved = true;
       clearTimeout(calm);
       calm = undefined;

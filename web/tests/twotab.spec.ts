@@ -259,6 +259,100 @@ test("an open tab picks up the offline edits of one that is closed", async ({ co
   await expect(text(b)).toHaveValue("not lost", { timeout: 15_000 });
 });
 
+/** What the tests below need of a session's insides. */
+interface Insides {
+  adopting: boolean;
+  adopt(): Promise<void>;
+  storages: { open(doc: string, id: bigint): Promise<unknown> }[];
+  core: { applyOps(frame: Uint8Array): unknown };
+  receive(frame: Uint8Array): void;
+}
+
+test("a closed tab's log is looked at again when it has grown", async ({ context }) => {
+  const doc = freshDoc();
+  const a = await open(context, doc);
+  const c = await open(context, doc);
+  for (const page of [a, c]) await page.getByRole("button", { name: "Disconnect" }).click();
+  await type(c, "end", "one");
+  await saved(c);
+  const was = await id(c);
+  await c.close();
+  await expect(text(a)).toHaveValue("one", { timeout: 15_000 });
+
+  // All of this between two looks.
+  const looking = (on: boolean) =>
+    a.evaluate((on) => void ((window.session as unknown as Insides).adopting = !on), on);
+  await looking(false);
+  const again = await open(context, doc);
+  expect(await id(again)).toBe(was);
+  await again.getByRole("button", { name: "Disconnect" }).click();
+  await type(again, "end", " two");
+  await saved(again);
+  await again.close();
+  await looking(true);
+  await expect(text(a)).toHaveValue("one two", { timeout: 15_000 });
+});
+
+test("a log that cannot be read for a moment is read later", async ({ context }) => {
+  const doc = freshDoc();
+  const a = await open(context, doc);
+  await a.getByRole("button", { name: "Disconnect" }).click();
+  await a.evaluate(() => {
+    const [storage] = (window.session as unknown as Insides).storages;
+    const open = storage!.open.bind(storage);
+    let failures = 0;
+    storage!.open = async (doc, id) => {
+      if (failures++ === 0) throw new Error("busy");
+      (window as unknown as { retried: boolean }).retried = true;
+      return open(doc, id);
+    };
+  });
+  const c = await open(context, doc);
+  await c.getByRole("button", { name: "Disconnect" }).click();
+  await type(c, "end", "patience");
+  await saved(c);
+  await c.close();
+  await expect(text(a)).toHaveValue("patience", { timeout: 20_000 });
+  expect(await a.evaluate(() => window.session!.damaged)).toBe(0);
+});
+
+test("after a crash of the merge core nothing more is sent", async ({ context }) => {
+  const a = await open(context, freshDoc());
+  await a.evaluate(() => {
+    const session = window.session as unknown as Insides;
+    session.core.applyOps = () => {
+      throw new WebAssembly.RuntimeError("unreachable");
+    };
+    session.receive(new Uint8Array(1));
+  });
+  await expect(status(a)).toHaveText("Stopped");
+  await expect(text(a)).not.toBeEditable();
+});
+
+test("taking over a closed tab's edits ends being identical", async ({ context }) => {
+  const doc = freshDoc();
+  const [a, b, c] = [await open(context, doc), await open(context, doc), await open(context, doc)];
+  await type(a, "end", "x");
+  await expectConverged([a, b, c]);
+  for (const page of [a, b]) {
+    await page.evaluate(() => void ((window.session as unknown as Insides).adopting = true));
+  }
+  await c.getByRole("button", { name: "Disconnect" }).click();
+  await type(c, "end", "y");
+  await saved(c);
+  await c.close();
+  await expectConverged([a, b]);
+  const same = await a.evaluate(async () => {
+    const session = window.session as unknown as Insides;
+    session.adopting = false;
+    await session.adopt();
+    return [...window.session!.peers.values()].map((peer) => peer.same);
+  });
+  expect(same).not.toContain(true);
+  await expect(text(b)).toHaveValue("xy");
+  expect(await expectConverged([a, b])).toBe("xy");
+});
+
 test("a damaged log is let go of, and reported once", async ({ context }) => {
   const doc = freshDoc();
   const a = await open(context, doc);
@@ -310,6 +404,10 @@ test("an edit composed while a remote one arrives leaves that one alone", async 
   await b.keyboard.type("X");
   await a.waitForTimeout(500);
   await expect(text(a)).toHaveValue("azc"); // not disturbed
+  // Nor is it saved yet, or safe to close.
+  await expect(a.getByRole("listitem").first()).toContainText("saving");
+  const mayLeave = () => a.evaluate(() => dispatchEvent(new Event("beforeunload", { cancelable: true })));
+  expect(await mayLeave()).toBe(false);
   await compose("input", "a\u5b57c");
   await compose("compositionend");
   expect(await expectConverged([a, b])).toMatch(/^a(X\u5b57|\u5b57X)c$/);
