@@ -50,6 +50,9 @@ pub struct Received {
 
 /// Most ops in one reply. The peer's next ack asks for the rest.
 const REPLY_LIMIT: usize = 5_000;
+/// Most bytes in one reply, unless its first op alone is larger. The relay
+/// refuses frames over 16 MiB.
+const REPLY_BYTES: usize = 2 << 20;
 
 #[wasm_bindgen]
 impl Core {
@@ -105,7 +108,14 @@ impl Core {
                         && !ahead
                         && ack.digest == Some(self.replica.doc().digest()),
                     reply: (!missing.is_empty()).then(|| {
-                        let batch = missing.into_iter().take(REPLY_LIMIT).collect();
+                        let mut bytes = 0;
+                        let fits = |env: &Envelope| {
+                            let first = bytes == 0;
+                            bytes += encode(env).len();
+                            first || bytes <= REPLY_BYTES
+                        };
+                        let batch =
+                            missing.into_iter().take(REPLY_LIMIT).take_while(fits).collect();
                         wire::encode(&Msg::Ops(batch))
                     }),
                     ..Received::default()
@@ -114,6 +124,14 @@ impl Core {
                 Ok(received)
             }
         }
+    }
+
+    /// Takes in everything another replica had in its log.
+    pub fn absorb(&mut self, log: &[u8]) -> Result<Received, JsError> {
+        let mut ops = Vec::new();
+        scan(&mut log.to_vec(), false, |env| ops.push(env))
+            .map_err(|e| JsError::new(&format!("the log is damaged at byte {}", e.offset)))?;
+        Ok(self.take_in(ops))
     }
 
     /// The frame that tells peers what this replica has.
@@ -237,6 +255,33 @@ mod tests {
         assert_eq!(ops.len(), REPLY_LIMIT);
         assert!(ops.iter().all(|e| e.origin == ReplicaId(2)));
         assert!(ops.is_sorted_by_key(|e| e.lamport()));
+    }
+
+    /// The relay refuses frames over 16 MiB, and would every time.
+    #[test]
+    fn a_reply_is_limited_in_bytes_too() {
+        let (mut a, mut reader) = (Core::new(1), Core::new(2));
+        a.splice(0, 0, "x");
+        let node = a.replica.doc().visible()[0].0;
+        for _ in 0..5 {
+            let env = a.replica.mint_set(node, "note".into(), "v".repeat(1_000_000)).unwrap();
+            a.replica.integrate(env);
+        }
+        for round in 0.. {
+            let Some(reply) = a.apply_ops(&reader.ack()).ok().unwrap().reply else { break };
+            assert!(reply.len() < 3 << 20 && round < 6, "{} bytes in round {round}", reply.len());
+            reader.apply_ops(&reply).ok().unwrap();
+        }
+        assert_eq!(a.export_state(), reader.export_state());
+    }
+
+    #[test]
+    fn another_replicas_log_can_be_absorbed() {
+        let (mut a, mut b) = (Core::new(1), Core::new(2));
+        let log = a.splice(0, 0, "abc").records;
+        assert_eq!(b.absorb(&log).ok().unwrap().authors.len(), 3);
+        assert_eq!(b.absorb(&log).ok().unwrap().authors.len(), 0);
+        assert_eq!(b.text(), "abc");
     }
 
     #[test]

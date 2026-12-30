@@ -79,13 +79,14 @@ test("indexeddb_fallback_matches_opfs", async ({ page }) => {
   expect(await read(page, "indexeddb", "7")).toEqual(await read(page, "opfs", "7"));
 });
 
-test("an append that was cut short is ignored, wherever it was cut", async ({ page }) => {
+// Creation writes both header copies, and the two appends copy 0 and copy 1.
+// Each is eight bytes: copy 1, at offset 8, is the newest.
+
+test("an append that was cut short is ignored", async ({ page }) => {
   await blank(page);
   await append(page, "opfs", "7", [[1, 2], [3, 4]]);
-  // Creation and two appends wrote the header copies in the order 1, 0, 1:
-  // copy 0 is the older one, which the next append would write to.
   await blank(page);
-  await tamper(page, [{ at: -1, bytes: [9, 9, 9] }, { at: 0, bytes: [7, 0] }]);
+  await tamper(page, [{ at: -1, bytes: [9, 9, 9] }]);
   await blank(page);
   expect((await read(page, "opfs", "7")).bytes).toEqual([1, 2, 3, 4]);
   // And the log goes on from there.
@@ -94,6 +95,21 @@ test("an append that was cut short is ignored, wherever it was cut", async ({ pa
   await blank(page);
   expect((await read(page, "opfs", "7")).bytes).toEqual([1, 2, 3, 4, 5]);
 });
+
+for (const [which, at] of [["older", 0], ["newer", 8]] as const) {
+  test(`damage to the ${which} copy of the length loses nothing`, async ({ page }) => {
+    await blank(page);
+    await append(page, "opfs", "7", [[1, 2], [3, 4]]);
+    await blank(page);
+    await tamper(page, [{ at, bytes: [0x40] }]);
+    await blank(page);
+    expect((await read(page, "opfs", "7")).bytes).toEqual([1, 2, 3, 4]);
+    await blank(page);
+    await append(page, "opfs", "7", [[5]]);
+    await blank(page);
+    expect((await read(page, "opfs", "7")).bytes).toEqual([1, 2, 3, 4, 5]);
+  });
+}
 
 test("a log whose header is beyond repair is refused", async ({ page }) => {
   await blank(page);

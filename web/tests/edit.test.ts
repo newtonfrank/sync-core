@@ -15,6 +15,17 @@ test("a splice turns the old text into the new", () => {
   }
 });
 
+test("the caret tells which of several equal letters changed", () => {
+  // Deleting the first, the second and the last of "aaa".
+  expect(spliceBetween("aaa", "aa", 0)).toEqual({ index: 0, remove: 1, insert: "" });
+  expect(spliceBetween("aaa", "aa", 1)).toEqual({ index: 1, remove: 1, insert: "" });
+  expect(spliceBetween("aaa", "aa", 2)).toEqual({ index: 2, remove: 1, insert: "" });
+  // Typing one more after the first.
+  expect(spliceBetween("aaa", "aaaa", 2)).toEqual({ index: 1, remove: 0, insert: "a" });
+  // A caret that fits no such edit, as after undoing, is not believed.
+  expect(spliceBetween("abc", "xbc", 3)).toEqual({ index: 0, remove: 1, insert: "x" });
+});
+
 test("positions are in code points", () => {
   expect(spliceBetween("🦀🦀b", "🦀🦀xb")).toEqual({ index: 2, remove: 0, insert: "x" });
 });

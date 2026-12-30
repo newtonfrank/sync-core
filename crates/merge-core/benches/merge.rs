@@ -6,6 +6,9 @@
 //! integrated, because the promise is about the slowest ones; criterion, which
 //! only reports averages, then tracks the whole history for regressions.
 
+// A benchmark has to read the clock; the crate it measures must not.
+#![allow(clippy::disallowed_types)]
+
 use std::time::{Duration, Instant};
 
 use bench::{Gate, Measurement};

@@ -222,6 +222,90 @@ test("saving keeps up with typing, and leaving waits for it", async ({ context }
   await expect(text(a)).toHaveValue("x".repeat(50));
 });
 
+test("a page that cannot lock its replica does not open", async ({ context }) => {
+  // Otherwise two tabs might write as the same author.
+  await context.addInitScript(() => {
+    navigator.locks.request = () => Promise.reject(new DOMException("no", "SecurityError"));
+  });
+  const page = await context.newPage();
+  await page.goto(`/?doc=${freshDoc()}`);
+  await expect(page.getByRole("alert")).toContainText("cannot be opened");
+  await expect(text(page)).toBeDisabled();
+});
+
+test("one tab picks up the offline edits of all that were closed", async ({ context }) => {
+  const doc = freshDoc();
+  const [a, b] = [await open(context, doc), await open(context, doc)];
+  for (const [page, word] of [[a, "one"], [b, "two"]] as const) {
+    await page.getByRole("button", { name: "Disconnect" }).click();
+    await type(page, "end", word);
+    await saved(page);
+  }
+  await a.close();
+  await b.close();
+  const c = await open(context, doc);
+  await expect(text(c)).toHaveValue(/^(onetwo|twoone)$/);
+  await c.reload();
+  await expect(text(c)).toHaveValue(/^(onetwo|twoone)$/);
+});
+
+test("an edit composed while a remote one arrives leaves that one alone", async ({ context }) => {
+  const doc = freshDoc();
+  const [a, b] = [await open(context, doc), await open(context, doc)];
+  await type(a, "end", "abc");
+  await expect(text(b)).toHaveValue("abc");
+  // As an input method does it: "b" is replaced step by step.
+  const compose = (event: string, value?: string) =>
+    text(a).evaluate((field: HTMLTextAreaElement, [event, value]) => {
+      if (value !== undefined) {
+        field.value = value!;
+        field.setSelectionRange(2, 2);
+      }
+      field.dispatchEvent(new Event(event!));
+    }, [event, value] as const);
+  await compose("compositionstart");
+  await compose("input", "azc");
+  await text(b).evaluate((field: HTMLTextAreaElement) => {
+    field.focus();
+    field.setSelectionRange(1, 1);
+  });
+  await b.keyboard.type("X");
+  await a.waitForTimeout(500);
+  await expect(text(a)).toHaveValue("azc"); // not disturbed
+  await compose("input", "a\u5b57c");
+  await compose("compositionend");
+  expect(await expectConverged([a, b])).toMatch(/^a(X\u5b57|\u5b57X)c$/);
+});
+
+test("of two equal letters, the one that was deleted goes", async ({ context }) => {
+  const doc = freshDoc();
+  const [a, b] = [await open(context, doc), await open(context, doc)];
+  await type(a, "end", "aa");
+  await expect(text(b)).toHaveValue("aa");
+  await a.getByRole("button", { name: "Disconnect" }).click();
+  await type(a, "start", "");
+  await a.keyboard.press("Delete"); // the first
+  await type(b, "end", "");
+  await b.keyboard.press("Backspace"); // the second
+  await a.getByRole("button", { name: "Reconnect" }).click();
+  expect(await expectConverged([a, b])).toBe("");
+});
+
+test("the page does not claim to have saved what it has not", async ({ context }) => {
+  const a = await open(context, freshDoc());
+  const pen = a.getByRole("listitem").first();
+  await a.evaluate(() => {
+    const { log } = window.session as unknown as { log: { append(): Promise<void> } };
+    const gate = Promise.withResolvers<void>();
+    log.append = () => gate.promise;
+    (window as unknown as { fail(): void }).fail = () => gate.reject(new Error("the disk is full"));
+  });
+  await type(a, "end", "x");
+  await expect(pen).toContainText("saving");
+  await a.evaluate(() => (window as unknown as { fail(): void }).fail());
+  await expect(pen).toContainText("not saved");
+});
+
 test("a remote edit does not move the cursor away from its text", async ({ context }) => {
   const doc = freshDoc();
   const [a, b] = [await open(context, doc), await open(context, doc)];

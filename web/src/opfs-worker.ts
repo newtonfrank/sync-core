@@ -7,7 +7,7 @@
 // length in force and the unfinished append beyond it, invisible.
 //
 // The header holds two copies of the length, written in turn, each followed
-// by its complement. An update cut short spoils one copy, the older one.
+// by its complement. An update cut short, or damage, spoils one copy.
 
 // TypeScript only declares these for projects that contain nothing but workers.
 interface FileSystemSyncAccessHandle {
@@ -42,23 +42,36 @@ class LogFile {
   private failed = false;
 
   constructor(private file: FileSystemSyncAccessHandle) {
-    if (file.getSize() < HEADER) {
+    const header = new DataView(new ArrayBuffer(HEADER));
+    file.read(header, { at: 0 });
+    const present = file.getSize() - HEADER;
+    const copies = [0, 1].map((copy) => {
+      const length = header.getUint32(copy * 8, true);
+      return header.getUint32(copy * 8 + 4, true) === ~length >>> 0 ? length : -1;
+    }) as [number, number];
+    const longest = Math.max(...copies);
+
+    if (present <= 0 && longest <= 0) {
       // New, or died being created; nothing was ever acknowledged.
       file.truncate(0);
       file.write(new Uint8Array(HEADER), { at: 0 });
+      this.copy = 1;
+      this.commit(0);
       this.commit(0);
       return;
     }
-    const header = new DataView(new ArrayBuffer(HEADER));
-    file.read(header, { at: 0 });
-    const [first, second] = [0, 1].map((copy) => {
-      const length = header.getUint32(copy * 8, true);
-      const intact = header.getUint32(copy * 8 + 4, true) === ~length >>> 0;
-      return intact && HEADER + length <= file.getSize() ? length : -1;
-    }) as [number, number];
-    this.copy = second > first ? 1 : 0;
-    this.length = Math.max(first, second);
-    if (this.length < 0) throw new Error("the log's header is damaged");
+    if (longest < 0 || longest > present) throw new Error("the log's header is damaged");
+    this.copy = copies[1] > copies[0] ? 1 : 0;
+    if (Math.min(...copies) >= 0) {
+      // Whatever lies beyond is an append that never finished.
+      this.length = longest;
+      file.truncate(HEADER + longest);
+    } else {
+      // The spoiled copy may have been the newer one, and records missed here
+      // may have been sent. The header is only touched once all records are
+      // flushed, so everything present counts; damage to it will show.
+      this.commit(present);
+    }
   }
 
   read(): Uint8Array {

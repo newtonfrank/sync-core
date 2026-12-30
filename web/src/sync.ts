@@ -251,7 +251,8 @@ async function claimReplica(doc: string, storage: Storage) {
   }
 
   const id = crypto.getRandomValues(new BigUint64Array(1))[0]!;
-  await lock(doc, id, 0);
+  // Without locks, a duplicate of this tab could write as the same author.
+  if (!(await lock(doc, id, 0))) throw new Error("this browser refuses to lock the replica");
   const log = await storage.open(doc, id);
   sessionStorage.setItem(remembered, id.toString());
   return { id, core: new Core(id), log, damaged };
