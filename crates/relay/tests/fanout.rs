@@ -3,6 +3,7 @@ use std::time::Duration;
 use futures_util::{SinkExt, StreamExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::timeout;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
 
@@ -11,7 +12,7 @@ type Client = WebSocketStream<MaybeTlsStream<TcpStream>>;
 async fn start() -> String {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("ws://{}", listener.local_addr().unwrap());
-    tokio::spawn(relay::serve(listener));
+    tokio::spawn(relay::serve(listener, Vec::new()));
     url
 }
 
@@ -74,6 +75,40 @@ async fn joining_while_the_room_empties_does_not_split_it() {
         let mut c = join(&url, &doc).await;
         c.send(Message::Binary(vec![7])).await.unwrap();
         assert_eq!(next(&mut b).await, Some(vec![7]), "round {round}");
+    }
+}
+
+/// Browsers let any page connect to any server and only say, in `Origin`,
+/// which page it was.
+#[tokio::test]
+async fn pages_from_elsewhere_are_refused() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}/doc/x", listener.local_addr().unwrap());
+    tokio::spawn(relay::serve(listener, vec!["https://notes.example".into()]));
+    let connects = |origin: &'static str| {
+        let mut request = url.as_str().into_client_request().unwrap();
+        request.headers_mut().insert("origin", origin.parse().unwrap());
+        async move { connect_async(request).await.is_ok() }
+    };
+    for origin in [
+        "http://localhost:5173",
+        "http://127.0.0.1",
+        "http://[::1]:80",
+        "https://notes.example",
+    ] {
+        assert!(connects(origin).await, "{origin}");
+    }
+    for origin in [
+        "https://evil.example",
+        "http://localhost.evil.example",
+        "http://localhost:80.evil.example",
+        "http://evil.example/localhost",
+        "https://notes.example.evil.example",
+        "https://notes.example:444",
+        "null",
+        "",
+    ] {
+        assert!(!connects(origin).await, "{origin}");
     }
 }
 

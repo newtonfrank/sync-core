@@ -95,7 +95,7 @@ Measured on: Apple M2, 8 cores.
 
 ## What is checked
 
-A simulated run has two to four replicas and up to 120 edits. After the faults stop, every replica must show the text that a second, deliberately simple implementation of the rules says it should, and all states must match byte for byte. After every crash, a replica must have everything it had acknowledged.
+A simulated run has two to five replicas and up to 120 edits. After the faults stop, every replica must show the text that a second, deliberately simple implementation of the rules says it should, and all states must match byte for byte. After every crash, a replica must have everything it had acknowledged.
 
 | What goes wrong | What should happen | Test |
 |---|---|---|
@@ -125,7 +125,7 @@ A checker that never fails proves nothing. Three bugs can be switched on (`BUG=l
 
 ## What this does not do
 
-- **No access control.** Anyone who can reach the relay and knows a document's name can read and change it. The relay listens on this machine only unless told otherwise.
+- **No access control.** Anyone who can reach the relay and knows a document's name can read and change it. The relay listens on this machine only unless told otherwise. Web pages may connect only if this machine serves them, or if their origin is named when starting it (`relay 0.0.0.0:8787 https://notes.example`).
 - **No proof.** Simulation finds bugs in the runs it plays. It does not show that there are none.
 - **No partial copies.** Every replica holds the whole document in memory.
 - **No garbage collection in the browser.** It needs a fixed list of members, and tabs come and go. A page's log only grows.
