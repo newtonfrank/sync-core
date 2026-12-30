@@ -1,0 +1,1 @@
+{"metric":"recover_1gb","value":2.68,"unit":"s","hardware":"Apple M2, 8 cores","harness":"937428 edits by one author: 3 characters, then a new 4 kB value for one attribute, and so on; slowest of 3","threshold":5.0,"pass":true}

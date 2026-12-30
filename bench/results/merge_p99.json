@@ -1,0 +1,1 @@
+{"metric":"merge_p99","value":0.0119,"unit":"ms","hardware":"Apple M2, 8 cores","harness":"10000 ops by 3 concurrent authors, each op timed, 50 rounds; median 0.21 µs, 99.9% 25.8 µs; in memory, no disk","threshold":2.0,"pass":true}

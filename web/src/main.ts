@@ -137,7 +137,7 @@ function summary({ failure, link, peers }: Session): string {
   if (link === "connecting") return "The relay is not answering. Edits are saved here; trying again.";
   if (peers.size === 0) return "Connected. Nobody else has this document open.";
   const same = [...peers.values()].filter((peer) => peer.same).length;
-  const others = peers.size === 1 ? "the other replica" : `all ${peers.size} other replicas`;
+  const others = ["the other replica", "both other replicas"][peers.size - 1] ?? `all ${peers.size} other replicas`;
   if (same === peers.size) return `✓ Identical to ${others}`;
   return `Catching up with ${peers.size - same} of ${peers.size} other ${peers.size === 1 ? "replica" : "replicas"}`;
 }
