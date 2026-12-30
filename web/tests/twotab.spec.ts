@@ -249,6 +249,44 @@ test("one tab picks up the offline edits of all that were closed", async ({ cont
   await expect(text(c)).toHaveValue(/^(onetwo|twoone)$/);
 });
 
+test("an open tab picks up the offline edits of one that is closed", async ({ context }) => {
+  const doc = freshDoc();
+  const [a, b] = [await open(context, doc), await open(context, doc)];
+  for (const page of [a, b]) await page.getByRole("button", { name: "Disconnect" }).click();
+  await type(a, "end", "not lost");
+  await saved(a);
+  await a.close();
+  await expect(text(b)).toHaveValue("not lost", { timeout: 15_000 });
+});
+
+test("a damaged log is let go of, and reported once", async ({ context }) => {
+  const doc = freshDoc();
+  const a = await open(context, doc);
+  await type(a, "end", "abc");
+  await saved(a);
+  const was = await id(a);
+  await a.goto("/tests/blank.html");
+  await a.evaluate(async ([doc, id]) => {
+    const root = await navigator.storage.getDirectory();
+    const files = await (await root.getDirectoryHandle("sync-core")).getDirectoryHandle(`doc-${doc}`);
+    const name = `${BigInt(id!).toString(16).padStart(16, "0")}.log`;
+    const file = await files.getFileHandle(name);
+    const bytes = new Uint8Array(await (await file.getFile()).arrayBuffer());
+    bytes[60]! ^= 1;
+    const out = await file.createWritable();
+    await out.write(bytes);
+    await out.close();
+  }, [doc, was]);
+  const b = await open(context, doc);
+  await expect(b.getByRole("alert")).toContainText("damaged");
+  expect(await id(b)).not.toBe(was);
+  const held = () =>
+    b.evaluate(async () => (await navigator.locks.query()).held!.map((lock) => lock.name));
+  await expect.poll(held).toEqual([`sync-core/${doc}/${await id(b)}`]);
+  await b.waitForTimeout(6_000); // past the next look at closed tabs' logs
+  expect(await b.evaluate(() => window.session!.damaged)).toBe(1);
+});
+
 test("an edit composed while a remote one arrives leaves that one alone", async ({ context }) => {
   const doc = freshDoc();
   const [a, b] = [await open(context, doc), await open(context, doc)];
@@ -296,12 +334,14 @@ test("the page does not claim to have saved what it has not", async ({ context }
   const pen = a.getByRole("listitem").first();
   await a.evaluate(() => {
     const { log } = window.session as unknown as { log: { append(): Promise<void> } };
-    const gate = Promise.withResolvers<void>();
-    log.append = () => gate.promise;
-    (window as unknown as { fail(): void }).fail = () => gate.reject(new Error("the disk is full"));
+    log.append = () =>
+      new Promise((_, reject) => {
+        (window as unknown as { fail(): void }).fail = () => reject(new Error("the disk is full"));
+      });
   });
   await type(a, "end", "x");
   await expect(pen).toContainText("saving");
+  await a.waitForFunction(() => "fail" in window);
   await a.evaluate(() => (window as unknown as { fail(): void }).fail());
   await expect(pen).toContainText("not saved");
 });

@@ -1,6 +1,7 @@
 //! One simulated run: replicas, their disks, the network between them, and
 //! the schedule of edits and faults that a seed expands to.
 
+use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
 
 use log_store::{EditError, OpenError, Store};
@@ -43,8 +44,6 @@ pub struct Profile {
     pub snapshot_rot: bool,
     /// Forged far-future ops from a peer that is not a member.
     pub lamport_bombs: u64,
-    /// Offset of each replica's wall clock, by replica index.
-    pub clock_skew: Vec<i64>,
     pub bug: Option<Bug>,
 }
 
@@ -63,7 +62,6 @@ impl Profile {
             checkpoints: 0,
             snapshot_rot: false,
             lamport_bombs: 0,
-            clock_skew: vec![],
             bug: None,
         }
     }
@@ -93,7 +91,6 @@ impl Profile {
             checkpoints: some(12),
             snapshot_rot: some(1) == 1,
             lamport_bombs: some(2),
-            clock_skew: (0..5).map(|_| some(1 << 40) as i64 - some(1 << 40) as i64).collect(),
             bug: None,
         }
     }
@@ -143,6 +140,10 @@ pub struct Stats {
     pub damaged_snapshots: u64,
     pub tombstones_dropped: u64,
     pub quarantined: u64,
+    /// Edits with the same logical time as another author's.
+    pub equal_times: u64,
+    /// Inserts next to an element that someone else had already deleted.
+    pub built_on_deleted: u64,
     /// Most tombstones any replica held at once.
     pub peak_tombstones: u64,
 }
@@ -162,6 +163,8 @@ impl Stats {
         self.damaged_snapshots += other.damaged_snapshots;
         self.tombstones_dropped += other.tombstones_dropped;
         self.quarantined += other.quarantined;
+        self.equal_times += other.equal_times;
+        self.built_on_deleted += other.built_on_deleted;
         self.peak_tombstones = self.peak_tombstones.max(other.peak_tombstones);
     }
 }
@@ -340,7 +343,31 @@ impl<'a> World<'a> {
             self.crash(node, true);
             self.restart(node)?;
         }
-        check_convergence(&self.committed, &self.replicas())
+        check_convergence(&self.committed, &self.replicas())?;
+        self.count_conflicts();
+        Ok(())
+    }
+
+    fn count_conflicts(&mut self) {
+        let mut at_time: BTreeMap<_, u64> = BTreeMap::new();
+        let mut deletes: BTreeMap<Tag, Vec<_>> = BTreeMap::new();
+        for env in self.committed.values() {
+            *at_time.entry(env.lamport()).or_default() += 1;
+            if let Op::Del { target, ts } = &env.op {
+                deletes.entry(*target).or_default().push((env.origin, *ts));
+            }
+        }
+        self.stats.equal_times = at_time.values().map(|n| n - 1).sum();
+        // Nobody inserts next to what they know to be deleted. So if the
+        // delete is not even newer, the two were concurrent.
+        let built_on_deleted = |env: &&Envelope| match &env.op {
+            Op::Ins { after: Some(parent), .. } => deletes.get(parent).is_some_and(|deletes| {
+                deletes.iter().any(|(by, ts)| *by != env.origin && *ts <= env.lamport())
+            }),
+            _ => false,
+        };
+        self.stats.built_on_deleted =
+            self.committed.values().filter(built_on_deleted).count() as u64;
     }
 
     fn act(&mut self, node: usize, action: Action) -> Checked {

@@ -3,6 +3,7 @@
 
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { beforeAll, expect, test } from "vitest";
 import { Core, initSync } from "../src/core/wasm_bindings.js";
 
@@ -11,7 +12,7 @@ beforeAll(() => {
 });
 
 function native(seed: number) {
-  const root = new URL("../..", import.meta.url).pathname;
+  const root = fileURLToPath(new URL("../..", import.meta.url));
   const args = ["run", "-q", "-p", "wasm-bindings", "--example", "parity", "--", String(seed)];
   const out = execFileSync("cargo", args, { cwd: root, maxBuffer: 1 << 28 });
   let at = 4;

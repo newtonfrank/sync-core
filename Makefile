@@ -2,6 +2,9 @@
 
 .PHONY: up demo sim replay bench-merge bench-recover slo test test-rust test-web lint wasm web-deps relay
 
+# Everything below expects the binaries here.
+export CARGO_TARGET_DIR := $(CURDIR)/target
+
 WEB = cd web &&
 SIM = cargo run --quiet --release -p sim --
 

@@ -45,13 +45,18 @@ function start(session: Session) {
   // --- The text ---
 
   // A text field cannot hold a carriage return; a peer's might.
-  const shown = () => session.text.replaceAll("\r", "\u240D");
-  let before = shown();
+  const current = () => session.show().replaceAll("\r", "\u240D");
+  /** What the field held after the last change the session knows of. */
+  let before = current();
   let composing = false;
 
   function show() {
-    const text = shown();
-    if (composing || text === field.value) return;
+    // While an input method is composing, the field must not be touched.
+    // The session goes on counting positions in the text it showed last, so
+    // the edit will mean what the user saw.
+    if (composing) return;
+    const text = current();
+    if (text === field.value) return;
     const { selectionStart, selectionEnd, selectionDirection, scrollTop } = field;
     const start = moveCursor(field.value, text, selectionStart);
     const end = moveCursor(field.value, text, selectionEnd);
@@ -61,17 +66,10 @@ function start(session: Session) {
   }
 
   function edit() {
-    // While an input method is composing, the field must not be touched, so
-    // it may lag behind the document. What the user did is the difference
-    // from what the field last showed; where that now belongs is found by
-    // moving its position along with the changes since.
     if (composing) return;
-    const { index, remove, insert } = spliceBetween(before, field.value);
-    const current = shown();
-    const units = [...before].slice(0, index).join("").length;
-    const moved = [...current.slice(0, moveCursor(before, current, units))].length;
+    const { index, remove, insert } = spliceBetween(before, field.value, field.selectionStart);
     before = field.value;
-    session.splice(moved, remove, insert);
+    session.splice(index, remove, insert);
     show();
   }
 
@@ -96,6 +94,26 @@ function start(session: Session) {
     else session.disconnect();
   });
 
+  // Says "saving" at once, but "saved" only after a pause, so that it does
+  // not flicker with every key.
+  let unsaved = false;
+  let calm: ReturnType<typeof setTimeout> | undefined;
+  function saveNote(): string {
+    if (session.failure !== undefined) return "not saved";
+    if (session.saving) {
+      unsaved = true;
+      clearTimeout(calm);
+      calm = undefined;
+    } else if (unsaved) {
+      calm ??= setTimeout(() => {
+        unsaved = false;
+        calm = undefined;
+        report();
+      }, 300);
+    }
+    return unsaved ? "saving" : `saved in ${session.storage === "opfs" ? "a private file" : "IndexedDB"}`;
+  }
+
   let announce: ReturnType<typeof setTimeout> | undefined;
   function report() {
     link.textContent = session.link === "disconnected" ? "Reconnect" : "Disconnect";
@@ -105,7 +123,11 @@ function start(session: Session) {
       warn("This tab can no longer save, so editing is off. Copy anything you still need, free up some space, and reload.");
     }
 
-    recorder.report(session.id, true, `saved in ${session.storage === "opfs" ? "a private file" : "IndexedDB"}`);
+    if (session.damaged > 0 && problem.hidden) {
+      warn("A saved copy of this document is damaged and was left alone. Edits that only it had are missing here. Everything else arrives from other tabs and devices as they connect.");
+    }
+
+    recorder.report(session.id, true, saveNote());
     for (const id of new Set([...recorder.known(), ...session.peers.keys()])) {
       if (id === session.id) continue;
       const peer = session.link === "connected" ? session.peers.get(id) : undefined;
@@ -126,9 +148,6 @@ function start(session: Session) {
     status: report,
   };
   report();
-  if (session.damaged > 0) {
-    warn("A saved copy of this document is damaged and was left alone. This tab started a new one, and will fill it from any other tab or device that is connected.");
-  }
 }
 
 function summary({ failure, link, peers }: Session): string {

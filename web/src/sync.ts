@@ -11,10 +11,12 @@
 // relay that forgets everything, all in the same way.
 
 import init, { Core, type Received } from "./core/wasm_bindings.js";
-import { openStorage, type Log, type Storage } from "./store";
+import { openStorages, type Log, type Storage } from "./store";
 
 const ACK_AFTER_CHANGE = 150;
 const ACK_WHEN_IDLE = 2_000;
+/** How often to look for logs of tabs that have closed. */
+const ADOPT_EVERY = 5_000;
 /** A peer not heard from for this long has probably gone. */
 const PEER_TIMEOUT = 3 * ACK_WHEN_IDLE;
 /** Larger frames are not sent at all: the peers' acks will fetch the
@@ -54,30 +56,51 @@ export class Session {
   /** Records waiting for the write in progress to finish. */
   private waiting: Uint8Array[] = [];
   private writes = 0;
+  /** Logs of closed tabs that hold nothing new. */
+  private readonly adopted = new Set<bigint>();
+  private adopting = false;
 
   private constructor(
     readonly id: bigint,
-    readonly storage: Storage["kind"],
-    /** How many logs could not be read and were left alone. */
-    readonly damaged: number,
+    private readonly doc: string,
+    private readonly storages: Storage[],
+    /** Logs that could not be read and were left alone. */
+    private readonly unreadable: Set<bigint>,
     private core: Core,
     private log: Log,
     private url: string,
-  ) {
-    this.connect();
-    setInterval(() => this.tick(), ACK_WHEN_IDLE);
+  ) {}
+
+  static async open(doc: string, relay: string): Promise<Session> {
+    await init();
+    const storages = await openStorages();
+    const { id, core, log, unreadable } = await claimReplica(doc, storages[0]!);
+    const url = `${relay}/doc/${encodeURIComponent(doc)}`;
+    const session = new Session(id, doc, storages, unreadable, core, log, url);
+    await session.adopt();
+    session.connect();
+    setInterval(() => session.tick(), ACK_WHEN_IDLE);
+    setInterval(() => void session.adopt(), ADOPT_EVERY);
+    return session;
   }
 
-  static async open(doc: string, relay: string, kind?: Storage["kind"]): Promise<Session> {
-    await init();
-    const storage = await openStorage(kind);
-    const { id, core, log, damaged } = await claimReplica(doc, storage);
-    const url = `${relay}/doc/${encodeURIComponent(doc)}`;
-    return new Session(id, storage.kind, damaged, core, log, url);
+  get storage(): Storage["kind"] {
+    return this.storages[0]!.kind;
+  }
+
+  /** How many logs could not be read. */
+  get damaged(): number {
+    return this.unreadable.size;
   }
 
   get text(): string {
     return this.core.text();
+  }
+
+  /** The current text. `splice` counts positions in it until the next call,
+   * whatever arrives meanwhile. */
+  show(): string {
+    return this.core.show();
   }
 
   /** Whether there are edits that closing the tab now would lose. */
@@ -90,7 +113,8 @@ export class Session {
     return this.core.exportState();
   }
 
-  /** Replaces `remove` characters at `index`, counted in code points. */
+  /** Replaces `remove` characters at `index`, counted in code points, of the
+   * text last shown. */
   splice(index: number, remove: number, insert: string) {
     if (this.failure) return;
     const change = this.core.splice(index, remove, insert);
@@ -159,6 +183,11 @@ export class Session {
       // It has something this replica lacks: our ack will ask for it.
       if (ahead || behind > 0) this.ackSoon();
     }
+    this.took(records, authors);
+    this.on.status();
+  }
+
+  private took(records: Uint8Array, authors: BigUint64Array) {
     if (records.length > 0) {
       this.store(records);
       const counts = new Map<bigint, number>();
@@ -167,7 +196,54 @@ export class Session {
       this.on.text();
       this.ackSoon();
     }
-    this.on.status();
+  }
+
+  /**
+   * Takes over the edits of tabs that have closed, which may never have
+   * reached anyone. Their logs stay: the next tab to open may become one of
+   * those replicas again.
+   */
+  private async adopt() {
+    if (this.adopting) return;
+    this.adopting = true;
+    try {
+      for (const storage of this.storages) {
+        for (const id of await storage.list(this.doc)) {
+          if (id !== this.id && !this.failure) await this.adoptOne(storage, id);
+        }
+      }
+    } catch (error) {
+      console.error("cannot look for logs of closed tabs:", error);
+    } finally {
+      this.adopting = false;
+    }
+  }
+
+  private async adoptOne(storage: Storage, id: bigint) {
+    const release = await lock(this.doc, id, 0);
+    if (!release) {
+      this.adopted.delete(id); // in use, so it may grow
+      return;
+    }
+    try {
+      if (this.adopted.has(id) || this.unreadable.has(id)) return;
+      const log = await storage.open(this.doc, id);
+      try {
+        const received = this.core.absorb(await log.read());
+        const { records, authors } = received;
+        received.free();
+        this.took(records, authors);
+        this.adopted.add(id);
+      } finally {
+        await log.close();
+      }
+    } catch (error) {
+      console.error(`the log of replica ${id} cannot be read:`, error);
+      this.unreadable.add(id);
+    } finally {
+      release();
+      this.on.status();
+    }
   }
 
   /**
@@ -184,6 +260,7 @@ export class Session {
       this.waiting = [];
       await this.log.append(new Uint8Array(await batch.arrayBuffer()));
       this.writes -= 1;
+      this.on.status();
     });
     this.stored.catch((error: Error) => {
       if (this.failure) return;
@@ -222,8 +299,7 @@ export class Session {
 
 /**
  * Picks the replica this tab will be: the one it was before a reload, else
- * any that no tab is using, else a new one. Closing a tab therefore strands
- * nothing: the next tab to open carries on where it stopped.
+ * any that no tab is using, else a new one.
  *
  * A replica id is only ever used together with its log. Without the log
  * there is no telling which sequence numbers it has used, so if the browser
@@ -235,18 +311,22 @@ async function claimReplica(doc: string, storage: Storage) {
   const existing = await storage.list(doc);
   existing.sort((a, b) => Number(b.toString() === mine) - Number(a.toString() === mine));
 
-  let damaged = 0;
+  const unreadable = new Set<bigint>();
   for (const id of existing) {
     // A page being reloaded may take a moment to let go of its lock.
-    if (!(await lock(doc, id, id.toString() === mine ? 500 : 0))) continue;
+    const release = await lock(doc, id, id.toString() === mine ? 500 : 0);
+    if (!release) continue;
+    let log: Log | undefined;
     try {
-      const log = await storage.open(doc, id);
+      log = await storage.open(doc, id);
       const core = Core.recover(id, await log.read());
       sessionStorage.setItem(remembered, id.toString());
-      return { id, core, log, damaged };
+      return { id, core, log, unreadable };
     } catch (error) {
       console.error(`replica ${id} of "${doc}" cannot be opened:`, error);
-      damaged += 1;
+      unreadable.add(id);
+      await log?.close();
+      release();
     }
   }
 
@@ -255,19 +335,20 @@ async function claimReplica(doc: string, storage: Storage) {
   if (!(await lock(doc, id, 0))) throw new Error("this browser refuses to lock the replica");
   const log = await storage.open(doc, id);
   sessionStorage.setItem(remembered, id.toString());
-  return { id, core: new Core(id), log, damaged };
+  return { id, core: new Core(id), log, unreadable };
 }
 
-/** Takes the lock on a replica for as long as this page lives. */
-function lock(doc: string, id: bigint, wait: number): Promise<boolean> {
+/** Takes the lock on a replica, until this page goes away or the returned
+ * function is called. Returns nothing if someone else has it. */
+function lock(doc: string, id: bigint, wait: number): Promise<(() => void) | undefined> {
   return new Promise((resolve) => {
     const name = `sync-core/${doc}/${id}`;
     const options = wait ? { signal: AbortSignal.timeout(wait) } : { ifAvailable: true };
     navigator.locks
       .request(name, options, (held) => {
-        resolve(held !== null);
-        return held && new Promise(() => {});
+        if (held === null) return resolve(undefined);
+        return new Promise<void>((release) => resolve(release));
       })
-      .catch(() => resolve(false));
+      .catch(() => resolve(undefined));
   });
 }

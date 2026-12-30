@@ -12,6 +12,8 @@ export interface Log {
   read(): Promise<Uint8Array>;
   /** Resolves once `records` will survive a crash: all of them or none. */
   append(records: Uint8Array): Promise<void>;
+  /** Lets others open it. */
+  close(): Promise<void>;
 }
 
 export interface Storage {
@@ -20,6 +22,20 @@ export interface Storage {
   list(doc: string): Promise<bigint[]>;
   /** Opens a replica's log, creating it if there is none. */
   open(doc: string, replica: bigint): Promise<Log>;
+}
+
+/**
+ * Every storage there is, the one to write to first. The other may hold logs
+ * from when the first was refused.
+ */
+export async function openStorages(): Promise<Storage[]> {
+  const first = await openStorage();
+  if (first.kind === "indexeddb") return [first];
+  try {
+    return [first, await openStorage("indexeddb")];
+  } catch {
+    return [first];
+  }
 }
 
 export async function openStorage(kind?: Storage["kind"]): Promise<Storage> {
@@ -79,10 +95,12 @@ class OpfsStorage implements Storage {
   }
 
   async open(doc: string, replica: bigint): Promise<Log> {
-    await this.call({ do: "open", doc, name: nameOf(replica) });
+    const name = nameOf(replica);
+    await this.call({ do: "open", doc, name });
     return {
-      read: () => this.call({ do: "read" }) as Promise<Uint8Array>,
-      append: async (records) => void (await this.call({ do: "append", records })),
+      read: () => this.call({ do: "read", doc, name }) as Promise<Uint8Array>,
+      append: async (records) => void (await this.call({ do: "append", doc, name, records })),
+      close: async () => void (await this.call({ do: "close", doc, name })),
     };
   }
 }
@@ -128,6 +146,7 @@ class IdbStorage implements Storage {
         await this.write(CHUNKS, records, [doc, name, next]);
         next += 1;
       },
+      close: async () => {},
     };
   }
 

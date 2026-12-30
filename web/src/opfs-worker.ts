@@ -1,4 +1,4 @@
-// Owns one log file in the origin private file system. Synchronous access
+// Owns log files in the origin private file system. Synchronous access
 // handles, the only ones that can flush, exist only in workers.
 //
 // A file is a header and then the records, back to back. The header says how
@@ -27,9 +27,8 @@ declare global {
 export type Request =
   | { do: "probe" }
   | { do: "list"; doc: string }
-  | { do: "open"; doc: string; name: string }
-  | { do: "read" }
-  | { do: "append"; records: Uint8Array };
+  | { do: "open" | "read" | "close"; doc: string; name: string }
+  | { do: "append"; doc: string; name: string; records: Uint8Array };
 
 export type Reply = { value: unknown } | { error: string };
 
@@ -80,6 +79,10 @@ class LogFile {
     return records;
   }
 
+  close() {
+    this.file.close();
+  }
+
   append(records: Uint8Array) {
     if (this.failed) throw new Error("an earlier write failed");
     try {
@@ -124,7 +127,8 @@ async function access(file: FileSystemFileHandle): Promise<FileSystemSyncAccessH
   }
 }
 
-let log: LogFile | undefined;
+const logs = new Map<string, LogFile>();
+const keyOf = ({ doc, name }: { doc: string; name: string }) => `${name} ${doc}`;
 
 async function handle(request: Request): Promise<unknown> {
   switch (request.do) {
@@ -146,7 +150,7 @@ async function handle(request: Request): Promise<unknown> {
       const files = await folder(request.doc);
       const file = await access(await files.getFileHandle(`${request.name}.log`, { create: true }));
       try {
-        log = new LogFile(file);
+        logs.set(keyOf(request), new LogFile(file));
       } catch (error) {
         file.close();
         throw error;
@@ -154,9 +158,13 @@ async function handle(request: Request): Promise<unknown> {
       return;
     }
     case "read":
-      return log!.read();
+      return logs.get(keyOf(request))!.read();
     case "append":
-      return log!.append(request.records);
+      return logs.get(keyOf(request))!.append(request.records);
+    case "close":
+      logs.get(keyOf(request))!.close();
+      logs.delete(keyOf(request));
+      return;
   }
 }
 

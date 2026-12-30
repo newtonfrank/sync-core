@@ -50,7 +50,8 @@ fn kill_midwrite_then_recover_is_consistent() {
 #[test]
 fn sim_partition_delreinsert() {
     let stats = all_pass(4, Profile { partitions: 6, ..Profile::calm() });
-    assert!(stats.partitions == 6 * SEEDS && stats.edits > 0);
+    assert!(stats.partitions == 6 * SEEDS, "{stats:?}");
+    assert!(stats.built_on_deleted > SEEDS / 2, "{stats:?}");
 }
 
 #[test]
@@ -108,17 +109,13 @@ fn sim_lamport_bomb() {
     assert_eq!(stats.quarantined, 5 * SEEDS);
 }
 
-/// `clock_skew_changes_nothing`. Replicas' wall clocks are off by years, and
-/// the run is identical to the last byte, because nothing can read one: no
-/// API takes a wall-clock time, and `clippy.toml` bans `std::time` from the
-/// merge path.
+/// Logical clocks drift apart while replicas are cut off, and different edits
+/// get the same time. (Wall clocks cannot matter: no API takes their time,
+/// and `clippy.toml` bans `std::time` from the merge path.)
 #[test]
-fn sim_clock_skew() {
-    let skewed = Profile { clock_skew: vec![1 << 40, -(1 << 40), 7], ..Profile::from_seed(12) };
-    let straight = Profile { clock_skew: vec![], ..skewed.clone() };
-    for n in 0..SEEDS {
-        assert_eq!(run(seed_at(12, n), &skewed), run(seed_at(12, n), &straight));
-    }
+fn sim_equal_times() {
+    let stats = all_pass(12, Profile { partitions: 6, ..Profile::calm() });
+    assert!(stats.equal_times > 5 * SEEDS, "{stats:?}");
 }
 
 /// The point of the exercise: with a real bug present, the harness finds it,

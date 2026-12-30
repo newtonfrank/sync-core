@@ -1,6 +1,6 @@
 # sync-core
 
-A shared text document with no server in charge. Every copy accepts edits while offline, survives a crash at any moment, and ends up identical to all the others. The merge engine and its storage are Rust, and the same code runs in the browser as WebAssembly.
+A shared text document with no server in charge. Every copy accepts edits while offline, comes back from a crash with everything it had saved, and ends up identical to all the others. The merge engine and its storage are Rust, and the same code runs in the browser as WebAssembly.
 
 The hard part is knowing that this is true. So the repository includes a simulator that runs whole groups of replicas on fake networks and fake disks, breaks both, and can replay any failure from a 16-byte seed.
 
@@ -107,10 +107,12 @@ A simulated run has two to five replicas and up to 120 edits. After the faults s
 | Any single bit on disk flips | Everything is still there, or the store says it is damaged | `log_rot_is_never_silent` and two more |
 | Replicas are cut off from each other, and one deletes what another builds on | They agree afterwards | `sim_partition_delreinsert` |
 | Messages are lost, repeated, reordered or very late | No effect on the result | `sim_dup_delivery`, `sim_reorder`, `sim_slow_relay` |
-| Two replicas use the same logical time | The order is the same everywhere | `sim_clock_skew` |
+| Two replicas give different edits the same logical time | The order is the same everywhere | `sim_equal_times` |
 | A peer claims a time far in the future | Its op is refused | `sim_lamport_bomb` |
 | Deleted text is garbage collected | Nothing that anyone may still refer to is dropped | `sim_gc_safety` |
 | The browser deletes a tab's storage | The tab becomes a new replica and is filled by the others | `opfs_evict_rehydrates_from_log` |
+| Tabs are closed with edits that never reached anyone | Any tab open on the document, or opened later, takes them over | `an open tab picks up the offline edits of one that is closed` |
+| Text is being composed or replaced while remote edits arrive | Only what the user saw and replaced is deleted | `an edit composed while a remote one arrives leaves that one alone` |
 | The relay is killed while two tabs are typing | Both keep all edits, and agree once it is back | `edits survive the relay being killed` |
 
 A checker that never fails proves nothing. Three bugs can be switched on (`BUG=lying-disk`, `eager-gc`, `no-resend`), and the tests require that the simulator finds each of them. Bugs it found in this code, with their seeds, are in [`regressions.rs`](crates/sim/tests/regressions.rs).
@@ -132,4 +134,6 @@ A checker that never fails proves nothing. Three bugs can be switched on (`BUG=l
 - **No late joiners after garbage collection.** A native group that compacts cannot bring in a new member, or replace one whose disk is damaged, except from a copy of its directory.
 - **No format upgrades.** A change to the log or message format would need a converter.
 - **One process per log directory.** Nothing enforces this for native replicas. In the browser, a lock does.
+- **An edit takes a moment to save.** The page says "saving" until the disk has it, and asks before it closes. A crash in that moment loses the last few keystrokes.
+- **HTTPS or localhost only.** Browsers offer the storage and locks this needs to no other page.
 - **No rich text.** Attributes merge, but the page does not show them.

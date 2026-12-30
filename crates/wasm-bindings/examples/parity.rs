@@ -25,6 +25,7 @@ fn main() {
     for _ in 0..400 {
         let author = random(3);
         let at = random(authors[author].text().chars().count() + 1);
+        authors[author].show();
         let change = authors[author].splice(at, random(4), words[random(words.len())]);
         frames.push(change.frame);
         for _ in 0..random(4) {
