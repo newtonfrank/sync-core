@@ -13,3 +13,9 @@ edition = "2021"
 rust-version = "1.83"
 license = "MIT"
 publish = false
+
+# Tests and debug builds run thousands of simulated schedules; unoptimized
+# they take minutes. Debug assertions and overflow checks stay on.
+[profile.dev]
+opt-level = 1
+debug = "line-tables-only"

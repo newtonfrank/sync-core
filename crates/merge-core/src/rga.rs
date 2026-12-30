@@ -2,19 +2,17 @@
 //! local edits and folds in ops (its own or a peer's) via [`DocState::apply`].
 //!
 //! This is not a second data structure parallel to `DocState` — `Rga` owns
-//! exactly one `DocState` and adds nothing but (a) a per-replica counter for
-//! minting fresh, never-reused `Tag`s, and (b) [`Rga::to_vec`], a thin
-//! wrapper over `DocState`'s resolved-order traversal (see
-//! `state.rs::resolved_tags`) that maps each resolved tag to its `char`.
+//! exactly one `DocState` and adds nothing but (a) a replica identity for
+//! minting fresh, never-reused `Tag`s, and (b) [`Rga::to_vec`], the values
+//! from [`DocState::visible`].
 //!
 //! All correctness — idempotency, causal buffering, poison quarantine,
 //! tombstone-omitting traversal, deterministic sibling tie-break — lives in
-//! [`DocState`] (Task 1.2) and its `resolved_tags` addition (Task 1.3). This
-//! module only mints ops and exposes the resolved sequence.
+//! [`DocState`]. This module only mints ops and exposes the resolved sequence.
 
 use crate::op::Op;
 use crate::state::{Applied, DocState};
-use crate::tag::{ReplicaId, Tag};
+use crate::tag::{Lamport, ReplicaId, Tag};
 
 /// A single replica's view of an RGA sequence: an op-minting factory plus
 /// the [`DocState`] this replica has folded ops into (its own and any
@@ -22,16 +20,18 @@ use crate::tag::{ReplicaId, Tag};
 pub struct Rga {
     state: DocState,
     replica: ReplicaId,
-    /// The next, not-yet-used counter value this replica will mint. Only
-    /// ever incremented — a replica never reuses a counter, so `(replica,
-    /// counter)` tags stay globally unique per the `Tag` contract.
-    next_counter: u64,
 }
 
 impl Rga {
-    /// A fresh replica with an empty `DocState` and a counter starting at 0.
+    /// A fresh replica with an empty `DocState`.
     pub fn new(replica: ReplicaId) -> Self {
-        Self { state: DocState::new(), replica, next_counter: 0 }
+        Self { state: DocState::new(), replica }
+    }
+
+    /// The next unused Lamport time: one past everything this replica has
+    /// applied, its own ops included, so it is never handed out twice.
+    fn next_ts(&self) -> Lamport {
+        self.state.frontier().tick()
     }
 
     /// Mints a fresh, locally-unique `Tag` and inserts `val` immediately
@@ -45,8 +45,7 @@ impl Rga {
     /// resolves specially: a locally-minted insert whose parent is already
     /// known always applies cleanly.
     pub fn insert_after(&mut self, parent: Option<Tag>, val: char) -> Op {
-        let tag = Tag { replica: self.replica, counter: self.next_counter };
-        self.next_counter += 1;
+        let tag = Tag { replica: self.replica, counter: self.next_ts().0 };
 
         let op = Op::Ins { tag, after: parent, val };
         let applied = self.state.apply(op.clone());
@@ -64,7 +63,15 @@ impl Rga {
     /// level: deleting an already-deleted target is a no-op there, but this
     /// method always returns the `Op` regardless.
     pub fn delete(&mut self, target: Tag) -> Op {
-        let op = Op::Del { target };
+        let op = Op::Del { target, ts: self.next_ts() };
+        self.state.apply(op.clone());
+        op
+    }
+
+    /// Mints a register write on `node`, applying it locally before
+    /// returning it for broadcast.
+    pub fn set_reg(&mut self, node: Tag, key: String, val: String) -> Op {
+        let op = Op::SetReg { node, key, val, ts: self.next_ts(), replica: self.replica };
         self.state.apply(op.clone());
         op
     }
@@ -77,14 +84,9 @@ impl Rga {
     }
 
     /// The resolved sequence of surviving (non-tombstoned) characters, in
-    /// traversal order — see `state.rs::resolved_tags` for the algorithm and
-    /// the sibling tie-break convention.
+    /// traversal order — see [`DocState::visible`].
     pub fn to_vec(&self) -> Vec<char> {
-        self.state
-            .resolved_tags()
-            .into_iter()
-            .map(|tag| self.state.val(tag).expect("a resolved tag must have a stored value"))
-            .collect()
+        self.state.visible().into_iter().map(|(_, val)| val).collect()
     }
 
     /// The full underlying `DocState`, for byte-for-byte comparison across

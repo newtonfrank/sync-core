@@ -17,10 +17,14 @@ pub struct ReplicaId(pub u64);
 /// A unique, totally-ordered identity for one CRDT element (an RGA node, a
 /// register write, ...), assigned by the replica that created it.
 ///
-/// `counter` is a per-replica, monotonically increasing sequence number
-/// (the replica's own local op count) — *not* a Lamport timestamp. Two tags
-/// are equal only if both fields match; since each replica hands out each
-/// `counter` value at most once, `(replica, counter)` is globally unique.
+/// `counter` is the Lamport time at which the replica minted the element:
+/// one more than the highest time it had seen. Each replica's clock strictly
+/// increases, so `(replica, counter)` is globally unique. Two further
+/// properties follow, and both are load-bearing:
+///
+/// - a child's counter is always greater than its parent's, and
+/// - a new insert's tag sorts above every sibling its author could see, so
+///   text lands where it was typed rather than after existing siblings.
 ///
 /// Ordering is `(counter, replica)`: primarily by counter, with `replica`
 /// only as a tiebreaker when counters are equal (e.g. concurrent inserts
@@ -50,7 +54,7 @@ impl PartialOrd for Tag {
 /// path. Never derived from `SystemTime` or any wall-clock source — it only
 /// ever advances via [`Lamport::tick`] (a local event) or [`Lamport::observe`]
 /// (learning of a remote clock value).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Lamport(pub u64);
 
 impl Lamport {

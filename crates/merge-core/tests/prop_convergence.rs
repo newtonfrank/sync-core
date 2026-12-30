@@ -17,7 +17,7 @@
 //! shrunk-down failing case here is a real convergence bug in `merge-core`,
 //! not a test artifact.
 
-use merge_core::{converge, DocState, Lamport, Op, ReplicaId, Rga, Tag};
+use merge_core::{converge, DocState, Op, ReplicaId, Rga, Tag};
 use proptest::prelude::*;
 
 /// One replica-local action, referencing an existing tag by an
@@ -109,8 +109,6 @@ proptest! {
         let mut exchanged: Vec<Op> = Vec::new();
         for (i, actions) in all_actions.into_iter().enumerate() {
             let mut pool = vec![root];
-            let replica_id = ReplicaId(i as u64 + 1);
-            let mut lamport = Lamport(0);
 
             for action in actions {
                 let op = match action.kind {
@@ -126,16 +124,11 @@ proptest! {
                     }
                     ActionKind::SetReg(k, v) => {
                         let node = resolve_target(&pool, action.target_idx);
-                        lamport = lamport.tick();
-                        let op = Op::SetReg {
+                        replicas[i].set_reg(
                             node,
-                            key: REG_KEYS[k as usize % REG_KEYS.len()].to_string(),
-                            val: REG_VALS[v as usize % REG_VALS.len()].to_string(),
-                            ts: lamport,
-                            replica: replica_id,
-                        };
-                        replicas[i].apply(op.clone());
-                        op
+                            REG_KEYS[k as usize % REG_KEYS.len()].to_string(),
+                            REG_VALS[v as usize % REG_VALS.len()].to_string(),
+                        )
                     }
                 };
                 exchanged.push(op);

@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc f5cd0603c7507b7915c516271184a814d410c1e7c3ab98b467693f36c692350d # shrinks to all_actions = [[Action { kind: Delete, target_idx: 0 }], [Action { kind: Insert('a'), target_idx: 0 }, Action { kind: Delete, target_idx: 514305144185415746 }]], shuffle_seed = 0

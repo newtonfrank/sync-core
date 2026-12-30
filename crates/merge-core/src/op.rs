@@ -37,9 +37,12 @@ pub enum Op {
         after: Option<Tag>,
         val: char,
     },
-    /// Tombstone the element tagged `target`. Idempotent: deleting an
-    /// already-deleted target is a no-op.
-    Del { target: Tag },
+    /// Tombstone the element tagged `target`, as of Lamport time `ts`.
+    /// Idempotent: deleting an already-deleted target changes nothing the
+    /// reader can see. `ts` never decides whether the delete wins (it always
+    /// does); it exists so compaction can tell when every replica has
+    /// observed the delete.
+    Del { target: Tag, ts: Lamport },
     /// Set the attribute named `key` to `val` on the node tagged `node`, as
     /// of Lamport time `ts`.
     SetReg {
@@ -63,8 +66,19 @@ impl Op {
     pub fn primary_tag(&self) -> Tag {
         match self {
             Op::Ins { tag, .. } => *tag,
-            Op::Del { target } => *target,
+            Op::Del { target, .. } => *target,
             Op::SetReg { node, .. } => *node,
+        }
+    }
+
+    /// The Lamport time this op was minted at. All three variants draw from
+    /// the same per-replica clock, so for one replica these are strictly
+    /// increasing, and an op always has a greater time than anything its
+    /// author had seen.
+    pub fn lamport(&self) -> Lamport {
+        match self {
+            Op::Ins { tag, .. } => Lamport(tag.counter),
+            Op::Del { ts, .. } | Op::SetReg { ts, .. } => *ts,
         }
     }
 }
@@ -82,7 +96,7 @@ mod tests {
         let ins = Op::Ins { tag: t1, after: Some(t2), val: 'x' };
         assert_eq!(ins.primary_tag(), t1);
 
-        let del = Op::Del { target: t2 };
+        let del = Op::Del { target: t2, ts: Lamport(3) };
         assert_eq!(del.primary_tag(), t2);
 
         let set = Op::SetReg {

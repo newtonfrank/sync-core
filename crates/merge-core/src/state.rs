@@ -1,53 +1,55 @@
 //! `DocState`: the op-application engine — idempotency, causal buffering,
-//! and poison quarantine — that Tasks 1.3 (RGA) and 1.4 (LWW register map)
-//! will extend.
+//! poison quarantine, sequence order, register resolution, and compaction.
 //!
-//! This task intentionally does not implement sequence (RGA) ordering or
-//! last-write-wins register resolution; it proves the three properties an
-//! `Op`-based sync engine must have before either of those can be built on
-//! top: applying the same op twice is a no-op the second time, an `Ins`
-//! that arrives before its causal parent is held (not dropped) until the
-//! parent shows up, and a tag absurdly far beyond anything locally observed
-//! is quarantined rather than silently accepted.
+//! Everything is backed by ordered collections (never `HashMap`), so
+//! iteration order — and therefore the derived `PartialEq` and
+//! [`DocState::snapshot_bytes`] — is a pure function of the applied op set,
+//! never of arrival order or hasher state.
 //!
-//! State is backed entirely by `BTreeMap`/`BTreeSet` (never `HashMap`), so
-//! iteration order — and therefore `DocState`'s derived `PartialEq` — is a
-//! pure function of content, never of insertion order or hasher state.
-//! Byte-identical-state comparison (needed by Task 1.5's convergence
-//! proptest) is `DocState`'s derived `==`.
+//! # Representation
+//!
+//! The sequence is held in two parts, split at a Lamport time `floor`:
+//!
+//! - `nodes` holds elements minted after `floor`, as a tree: each knows the
+//!   element it was inserted `after`.
+//! - `base` holds elements minted at or before `floor`, as a flat list in
+//!   document order. Their tree structure has been discarded.
+//!
+//! The split is sound because every tag above `floor` sorts above every tag
+//! at or below it, and siblings are visited highest tag first. A new child of
+//! a base element therefore always comes directly after that element, before
+//! anything else in `base`, which is exactly where a walk of the full tree
+//! would have put it. [`DocState::compact`] raises `floor`; until it is
+//! called `floor` is 0 and `base` is empty.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::op::Op;
 use crate::registers::RegMap;
-use crate::tag::Tag;
+use crate::tag::{Lamport, Tag};
 
-/// Placeholder threshold for the "far future tag" poison check (Failure
-/// Atlas: "Lamport ceiling check ... reject ops beyond `local+window`").
-/// Not yet tuned against real workloads — Task 1.2 just needs a fixed,
-/// documented number so the behavior is testable and deterministic.
-const POISON_WINDOW: u64 = 1_000_000;
+/// How far past the local frontier an op's time may be before it is
+/// quarantined. A forged far-future time would otherwise win every register
+/// comparison and drag every honest clock forward with it.
+pub const POISON_WINDOW: u64 = 1_000_000;
 
 /// The outcome of [`DocState::apply`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Applied {
     /// A new op, successfully integrated into state.
     Applied,
-    /// The op's tag had already been applied; state is unchanged.
+    /// The op's effect was already present; nothing a reader can see changed.
     NoOp,
     /// An `Ins` whose `after` parent hasn't been seen yet; held pending and
-    /// will be retried automatically once the parent arrives.
+    /// retried automatically once the parent arrives.
     Buffered,
-    /// The op's tag is beyond the local causal frontier plus
-    /// [`POISON_WINDOW`]; quarantined, not applied, not buffered.
+    /// Quarantined: not applied, not buffered. The op is beyond the local
+    /// frontier plus [`POISON_WINDOW`], or it is causally impossible (an
+    /// insert after an element newer than itself, or after one that
+    /// compaction has already dropped).
     Poisoned,
 }
 
-/// A materialized RGA element, as inserted by an `Op::Ins`.
-///
-/// Deliberately minimal for this task: just enough to prove buffering and
-/// idempotency work. Task 1.3 will replace/extend this with real sequence
-/// (traversal order) bookkeeping.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Node {
     after: Option<Tag>,
@@ -55,29 +57,26 @@ struct Node {
 }
 
 /// The pure, deterministic state a replica folds ops into.
-///
-/// All fields are `BTreeMap`/`BTreeSet`, so two `DocState`s that have
-/// applied the same set of ops (in any order) compare `==` regardless of
-/// application order — this is the representation Task 1.5's convergence
-/// property will rely on.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct DocState {
-    /// Inserted elements, keyed by their own tag.
+    /// Elements at or below `floor`, in document order.
+    base: Vec<(Tag, char)>,
+    /// The tags in `base`, for membership tests.
+    base_tags: BTreeSet<Tag>,
+    /// Compaction watermark; see the module docs.
+    floor: Lamport,
+    /// Elements above `floor`, keyed by their own tag.
     nodes: BTreeMap<Tag, Node>,
-    /// Tombstoned target tags (from `Op::Del`). A target may be tombstoned
-    /// before its `Ins` arrives; both orders converge to the same result.
-    deleted: BTreeSet<Tag>,
-    /// Last-write-wins register map (Task 1.4): resolves concurrent
-    /// `SetReg` writes to the same `(node, key)` by comparing `(ts,
-    /// replica)`, never wall-clock time.
+    /// Tombstoned tags, each with the lowest Lamport time of any delete seen
+    /// for it (concurrent deletes of one element are possible).
+    deleted: BTreeMap<Tag, Lamport>,
+    /// Last-write-wins node attributes.
     regs: RegMap,
-    /// `Ins` ops buffered because their `after` parent hasn't been seen
-    /// yet, keyed by the missing parent's tag.
+    /// `Ins` ops whose `after` parent hasn't been seen, keyed by that parent.
     pending: BTreeMap<Tag, Vec<Op>>,
-    /// Highest `Tag.counter` observed across any replica, among ops that
-    /// have actually been applied (never among buffered or poisoned ops).
-    /// Used as the causal frontier for the poison-window ceiling check.
-    local_frontier: u64,
+    /// Highest Lamport time among ops actually applied (never buffered or
+    /// quarantined ones).
+    frontier: Lamport,
 }
 
 impl DocState {
@@ -86,224 +85,279 @@ impl DocState {
         Self::default()
     }
 
-    /// Whether an element with this tag has been inserted (and integrated —
-    /// not merely buffered).
+    /// Whether an element with this tag has been integrated and is still
+    /// held, tombstoned or not.
     pub fn contains(&self, tag: Tag) -> bool {
-        self.nodes.contains_key(&tag)
+        self.nodes.contains_key(&tag) || self.base_tags.contains(&tag)
     }
 
-    /// The highest `Tag.counter` this state has applied so far, across all
-    /// replicas. Exposed for tests and for downstream tasks that need to
-    /// reason about the causal frontier.
-    pub fn local_frontier(&self) -> u64 {
-        self.local_frontier
+    /// Whether the element is held and not deleted.
+    pub fn is_live(&self, tag: Tag) -> bool {
+        self.contains(tag) && !self.deleted.contains_key(&tag)
+    }
+
+    /// Whether the element was integrated at some point: either still held,
+    /// or old enough that compaction must have dropped it.
+    pub fn has_observed(&self, tag: Tag) -> bool {
+        tag.counter <= self.floor.0 || self.contains(tag)
+    }
+
+    /// Highest Lamport time applied so far. The next local op is minted at
+    /// `frontier().tick()`.
+    pub fn frontier(&self) -> Lamport {
+        self.frontier
+    }
+
+    /// The compaction watermark last passed to [`Self::compact`].
+    pub fn floor(&self) -> Lamport {
+        self.floor
+    }
+
+    /// Number of tombstones currently held in memory.
+    pub fn tombstones(&self) -> usize {
+        self.deleted.len()
+    }
+
+    /// The winning value of attribute `key` on `node`, if any.
+    pub fn reg(&self, node: Tag, key: &str) -> Option<&str> {
+        self.regs.get(node, key)
     }
 
     /// Applies `op`, folding it into state.
     ///
-    /// Idempotent: applying the same op twice yields `NoOp` the second
-    /// time, and leaves state byte-identical to having applied it once.
-    /// Causally ordered: an `Ins` whose `after` parent is unseen is held in
-    /// a pending buffer (keyed by the missing parent's tag) and retried —
-    /// recursively draining any further chained buffered ops — as soon as
-    /// that parent is applied. Poison-quarantined: an op whose tag is
-    /// beyond `local_frontier + POISON_WINDOW` is rejected outright,
-    /// without mutating state and without buffering it for later.
+    /// Idempotent, and tolerant of children arriving before their parents:
+    /// such an insert is buffered and integrated by the call that delivers
+    /// the parent. See [`Applied`] for what is quarantined.
     pub fn apply(&mut self, op: Op) -> Applied {
-        let tag = op.primary_tag();
-
-        if tag.counter > self.local_frontier.saturating_add(POISON_WINDOW) {
+        let time = op.lamport().0.max(op.primary_tag().counter);
+        if time > self.frontier.0.saturating_add(POISON_WINDOW) {
             return Applied::Poisoned;
         }
 
-        self.apply_checked(op, tag)
+        let mut unblocked = VecDeque::new();
+        let outcome = self.apply_one(op, &mut unblocked);
+        while let Some(next) = unblocked.pop_front() {
+            self.apply_one(next, &mut unblocked);
+        }
+        outcome
     }
 
-    /// Applies an op already known to be within the poison window. Shared
-    /// by `apply` (fresh ops) and by the buffer-drain path (ops that were
-    /// already checked when they were first buffered).
-    fn apply_checked(&mut self, op: Op, tag: Tag) -> Applied {
-        match op {
+    /// Applies one op; anything it unblocks is appended to `unblocked`
+    /// rather than recursed into, so chain length never costs stack.
+    fn apply_one(&mut self, op: Op, unblocked: &mut VecDeque<Op>) -> Applied {
+        let time = op.lamport();
+        let outcome = match op {
             Op::Ins { tag, after, val } => {
-                if self.nodes.contains_key(&tag) {
+                if self.has_observed(tag) {
                     return Applied::NoOp;
                 }
                 if let Some(parent) = after {
-                    if !self.nodes.contains_key(&parent) {
-                        self.pending
-                            .entry(parent)
-                            .or_default()
-                            .push(Op::Ins { tag, after, val });
+                    if parent.counter >= tag.counter {
+                        return Applied::Poisoned;
+                    }
+                    if !self.contains(parent) {
+                        if self.has_observed(parent) {
+                            return Applied::Poisoned;
+                        }
+                        self.pending.entry(parent).or_default().push(Op::Ins { tag, after, val });
                         return Applied::Buffered;
                     }
                 }
                 self.nodes.insert(tag, Node { after, val });
-                self.observe_frontier(tag);
-                self.drain_pending(tag);
+                unblocked.extend(self.pending.remove(&tag).into_iter().flatten());
                 Applied::Applied
             }
-            Op::Del { target } => {
-                if self.deleted.contains(&target) {
-                    return Applied::NoOp;
+            Op::Del { target, ts } => {
+                if self.has_observed(target) && !self.contains(target) {
+                    Applied::NoOp
+                } else {
+                    let repeat = self.deleted.contains_key(&target);
+                    let earliest = self.deleted.entry(target).or_insert(ts);
+                    *earliest = ts.min(*earliest);
+                    if repeat { Applied::NoOp } else { Applied::Applied }
                 }
-                self.deleted.insert(target);
-                self.observe_frontier(tag);
-                self.drain_pending(tag);
-                Applied::Applied
             }
             Op::SetReg { node, key, val, ts, replica } => {
-                // `primary_tag()` for `SetReg` is `node` — the identity of
-                // an already-existing element, already checked against the
-                // frontier by `apply`. But the write's actual logical time
-                // is `ts`, which is never covered by that check. A `ts` far
-                // beyond the frontier must independently be quarantined
-                // here, or an unguarded poisoned timestamp would silently
-                // persist in `regs` and could permanently win every future
-                // comparison for that register.
-                if ts.0 > self.local_frontier.saturating_add(POISON_WINDOW) {
-                    return Applied::Poisoned;
+                let dropped = self.has_observed(node) && !self.contains(node);
+                if !dropped && self.regs.set(node, key, val, ts, replica) {
+                    Applied::Applied
+                } else {
+                    Applied::NoOp
                 }
-                // `RegMap::set` itself implements LWW resolution: it wins
-                // (mutates, returns `true`) iff `(ts, replica)` is strictly
-                // greater than whatever's currently stored, which covers
-                // both "genuinely new/concurrent write" and "re-applying
-                // the same op" (loses to itself, since `<=` doesn't win) in
-                // one comparison — no separate idempotency check needed.
-                if !self.regs.set(node, key.clone(), val, ts, replica) {
-                    return Applied::NoOp;
-                }
-                self.observe_frontier(tag);
-                self.drain_pending(tag);
-                Applied::Applied
             }
-        }
-    }
-
-    /// Advances the causal frontier to account for a tag that was just
-    /// actually applied (never called for buffered or poisoned ops).
-    fn observe_frontier(&mut self, tag: Tag) {
-        self.local_frontier = self.local_frontier.max(tag.counter);
-    }
-
-    /// After integrating an element tagged `parent`, retries any ops that
-    /// were held because they were waiting on it — recursively, so a chain
-    /// of buffered inserts (each waiting on the previous) fully drains in
-    /// one `apply` call.
-    fn drain_pending(&mut self, parent: Tag) {
-        let Some(waiting) = self.pending.remove(&parent) else {
-            return;
         };
-        for op in waiting {
-            let tag = op.primary_tag();
-            self.apply_checked(op, tag);
-        }
+        // Losing writes and repeated deletes count too: the frontier must
+        // depend on which ops arrived, not on the order they arrived in.
+        self.frontier = self.frontier.observe(time);
+        outcome
     }
 
-    /// The character stored at `tag`, or `None` if no such element has been
-    /// integrated. Used by [`crate::Rga::to_vec`] to map resolved tags back
-    /// to their values without exposing `Node` outside the crate.
-    pub(crate) fn val(&self, tag: Tag) -> Option<char> {
-        self.nodes.get(&tag).map(|node| node.val)
-    }
-
-    /// Resolved traversal order (Task 1.3): a pre-order walk of the forest
-    /// formed by `after` pointers, with tombstoned tags omitted entirely (no
-    /// gaps, no placeholders — a deleted element simply isn't yielded, but
-    /// its children still are, anchored to it as ever).
+    /// Every held element in document order, tombstoned ones included.
     ///
-    /// Roots are elements with `after: None`; among any set of siblings that
-    /// share the same `after` parent (including the roots themselves), ties
-    /// are broken by `Tag`, **descending** — a newer/higher-tag concurrent
-    /// insert at a position lands closer to its parent than an older one.
-    /// This is an arbitrary but fixed convention (ascending would be an
-    /// equally valid choice); descending is what this crate uses, and it is
-    /// the only thing that matters for cross-replica agreement, since the
-    /// order is then a pure function of the (immutable) `Tag`s themselves,
-    /// never of the order ops happened to be applied in.
-    pub(crate) fn resolved_tags(&self) -> Vec<Tag> {
-        // Group every inserted element by its `after` parent. `BTreeMap` /
-        // `BTreeSet` keep iteration a pure function of content, never of
-        // insertion order — required for determinism across replicas.
-        let mut children: BTreeMap<Option<Tag>, BTreeSet<Tag>> = BTreeMap::new();
+    /// Siblings (elements inserted after the same parent) are visited
+    /// highest tag first. Iterative: a run of typed text is a tree as deep
+    /// as the run is long.
+    fn walk(&self) -> Vec<(Tag, char)> {
+        // Ascending within each parent because `nodes` iterates ascending;
+        // popping from the end of the stack then yields descending order.
+        let mut children: BTreeMap<Option<Tag>, Vec<Tag>> = BTreeMap::new();
         for (tag, node) in &self.nodes {
-            children.entry(node.after).or_default().insert(*tag);
+            children.entry(node.after).or_default().push(*tag);
         }
 
-        let mut out = Vec::with_capacity(self.nodes.len());
-        self.walk_children(None, &children, &mut out);
+        let mut out = Vec::with_capacity(self.base.len() + self.nodes.len());
+        let mut stack: Vec<Tag> = Vec::new();
+        let mut emit_subtrees = |anchor: Option<Tag>, out: &mut Vec<(Tag, char)>| {
+            stack.extend(children.get(&anchor).into_iter().flatten());
+            while let Some(tag) = stack.pop() {
+                out.push((tag, self.nodes[&tag].val));
+                stack.extend(children.get(&Some(tag)).into_iter().flatten());
+            }
+        };
+
+        emit_subtrees(None, &mut out);
+        for &(tag, val) in &self.base {
+            out.push((tag, val));
+            emit_subtrees(Some(tag), &mut out);
+        }
         out
     }
 
-    /// A canonical, deterministic byte serialization of the folded state.
+    /// The document as a reader sees it: surviving elements in order.
+    pub fn visible(&self) -> Vec<(Tag, char)> {
+        let mut out = self.walk();
+        out.retain(|(tag, _)| !self.deleted.contains_key(tag));
+        out
+    }
+
+    /// Folds everything at or below `watermark` into `base`, dropping
+    /// tombstones deleted at or below it. Returns how many were dropped.
+    /// A `watermark` at or below the current floor does nothing.
     ///
-    /// Two `DocState`s that are `==` produce byte-identical output, and the
-    /// encoding walks only `BTreeMap`/`BTreeSet`s in key order, so the bytes
-    /// are a pure function of applied-op content — never application order.
-    /// This is the representation the log-store snapshot (Milestone 2) and
-    /// the native/WASM parity check (Milestone 5) compare. `pending` is
-    /// deliberately excluded: buffered-but-unintegrated ops are not part of
-    /// the converged state.
+    /// The visible document never changes. What the caller must guarantee is
+    /// that this replica already holds every op with time `<= watermark`, and
+    /// that no op it has yet to receive refers to an element whose delete is
+    /// at or below it. [`crate::Replica::compact`] derives a watermark for
+    /// which both hold; call that instead unless you are testing this.
+    ///
+    /// A deleted element stays while a node above the watermark is still
+    /// anchored to it, since that node's position depends on it. It goes in
+    /// a later pass, once the node itself has been folded in.
+    pub fn compact(&mut self, watermark: Lamport) -> usize {
+        if watermark <= self.floor {
+            return 0;
+        }
+        let order = self.walk();
+        self.nodes.retain(|tag, _| tag.counter > watermark.0);
+        let anchors: BTreeSet<Tag> = self.nodes.values().filter_map(|n| n.after).collect();
+
+        let before = self.deleted.len();
+        self.base.clear();
+        self.base_tags.clear();
+        for (tag, val) in order {
+            if tag.counter > watermark.0 {
+                continue;
+            }
+            let expired = self.deleted.get(&tag).is_some_and(|ts| *ts <= watermark);
+            if expired && !anchors.contains(&tag) {
+                self.deleted.remove(&tag);
+            } else {
+                self.base.push((tag, val));
+                self.base_tags.insert(tag);
+            }
+        }
+        self.floor = watermark;
+
+        let (base_tags, floor) = (&self.base_tags, self.floor);
+        self.regs.retain_nodes(|node| node.counter > floor.0 || base_tags.contains(&node));
+        before - self.deleted.len()
+    }
+
+    /// A canonical byte serialization of the folded state.
+    ///
+    /// Two `DocState`s that are `==` produce identical bytes. This is what
+    /// convergence checks, snapshots and the native/WASM parity gate compare.
+    /// `pending` is excluded: buffered ops are not part of the folded state.
     pub fn snapshot_bytes(&self) -> Vec<u8> {
-        fn tag_u128(t: Tag) -> u128 {
-            ((t.replica.0 as u128) << 64) | (t.counter as u128)
+        fn put_tag(buf: &mut Vec<u8>, t: Tag) {
+            let v = ((t.replica.0 as u128) << 64) | (t.counter as u128);
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        fn put_len(buf: &mut Vec<u8>, n: usize) {
+            buf.extend_from_slice(&(n as u32).to_le_bytes());
         }
         fn put_str(buf: &mut Vec<u8>, s: &str) {
-            buf.extend_from_slice(&(s.len() as u32).to_le_bytes());
+            put_len(buf, s.len());
             buf.extend_from_slice(s.as_bytes());
         }
 
         let mut buf = Vec::new();
-        buf.extend_from_slice(b"MCSNAP\x01");
+        buf.extend_from_slice(MAGIC);
+        buf.extend_from_slice(&self.floor.0.to_le_bytes());
+        buf.extend_from_slice(&self.frontier.0.to_le_bytes());
 
-        buf.extend_from_slice(&(self.nodes.len() as u32).to_le_bytes());
+        put_len(&mut buf, self.base.len());
+        for (tag, val) in &self.base {
+            put_tag(&mut buf, *tag);
+            buf.extend_from_slice(&(*val as u32).to_le_bytes());
+        }
+
+        put_len(&mut buf, self.nodes.len());
         for (tag, node) in &self.nodes {
-            buf.extend_from_slice(&tag_u128(*tag).to_le_bytes());
+            put_tag(&mut buf, *tag);
             match node.after {
                 None => buf.push(0),
                 Some(a) => {
                     buf.push(1);
-                    buf.extend_from_slice(&tag_u128(a).to_le_bytes());
+                    put_tag(&mut buf, a);
                 }
             }
             buf.extend_from_slice(&(node.val as u32).to_le_bytes());
         }
 
-        buf.extend_from_slice(&(self.deleted.len() as u32).to_le_bytes());
-        for tag in &self.deleted {
-            buf.extend_from_slice(&tag_u128(*tag).to_le_bytes());
+        put_len(&mut buf, self.deleted.len());
+        for (tag, ts) in &self.deleted {
+            put_tag(&mut buf, *tag);
+            buf.extend_from_slice(&ts.0.to_le_bytes());
         }
 
-        let regs: Vec<_> = self.regs.iter().collect();
-        buf.extend_from_slice(&(regs.len() as u32).to_le_bytes());
-        for ((node, key), (val, ts, replica)) in regs {
-            buf.extend_from_slice(&tag_u128(*node).to_le_bytes());
+        put_len(&mut buf, self.regs.iter().count());
+        for ((node, key), (val, ts, replica)) in self.regs.iter() {
+            put_tag(&mut buf, *node);
             put_str(&mut buf, key);
             put_str(&mut buf, val);
             buf.extend_from_slice(&ts.0.to_le_bytes());
             buf.extend_from_slice(&replica.0.to_le_bytes());
         }
-
-        buf.extend_from_slice(&self.local_frontier.to_le_bytes());
         buf
     }
 
+    /// CRC32C of [`Self::snapshot_bytes`]: a cheap way for two replicas to
+    /// compare states without exchanging them.
+    pub fn digest(&self) -> u32 {
+        crate::crc32c(&self.snapshot_bytes())
+    }
+
     /// Reconstruct a `DocState` from the bytes [`Self::snapshot_bytes`]
-    /// produced. Exact inverse: `load(&s.snapshot_bytes()) == Ok(s)` for any
-    /// `s` with no buffered `pending` ops (a snapshot is taken of converged
-    /// state, which by definition has none). `pending` comes back empty.
+    /// produced. Exact inverse for any state with nothing buffered.
     ///
-    /// Errors on a wrong magic, a buffer that ends mid-field, a `char` code
-    /// point that is not valid, non-UTF-8 register text, or trailing bytes
-    /// after a complete state — anything that means the blob is not exactly
-    /// what `snapshot_bytes` writes.
+    /// Errors on anything `snapshot_bytes` could not have written: a wrong
+    /// magic, a buffer that ends mid-field, an invalid `char` or UTF-8
+    /// sequence, or trailing bytes.
     pub fn load(bytes: &[u8]) -> Result<Self, LoadError> {
         let mut r = Cursor { buf: bytes, pos: 0 };
-        if r.take(7)? != b"MCSNAP\x01" {
+        if r.take(MAGIC.len())? != MAGIC {
             return Err(LoadError::BadMagic);
         }
-
         let mut state = DocState::new();
+        state.floor = Lamport(r.u64()?);
+        state.frontier = Lamport(r.u64()?);
 
+        for _ in 0..r.u32()? {
+            let tag = r.tag()?;
+            state.base.push((tag, r.char()?));
+            state.base_tags.insert(tag);
+        }
         for _ in 0..r.u32()? {
             let tag = r.tag()?;
             let after = match r.u8()? {
@@ -311,54 +365,30 @@ impl DocState {
                 1 => Some(r.tag()?),
                 _ => return Err(LoadError::Malformed),
             };
-            let val = char::from_u32(r.u32()?).ok_or(LoadError::BadChar)?;
+            let val = r.char()?;
             state.nodes.insert(tag, Node { after, val });
         }
-
         for _ in 0..r.u32()? {
             let tag = r.tag()?;
-            state.deleted.insert(tag);
+            state.deleted.insert(tag, Lamport(r.u64()?));
         }
-
         for _ in 0..r.u32()? {
             let node = r.tag()?;
             let key = r.string()?;
             let val = r.string()?;
-            let ts = crate::tag::Lamport(r.u64()?);
+            let ts = Lamport(r.u64()?);
             let replica = crate::tag::ReplicaId(r.u64()?);
             state.regs.set(node, key, val, ts, replica);
         }
-
-        state.local_frontier = r.u64()?;
 
         if r.pos != r.buf.len() {
             return Err(LoadError::TrailingBytes);
         }
         Ok(state)
     }
-
-    /// Appends `parent`'s children (and their descendants) to `out`, in
-    /// descending-`Tag` sibling order. Recursive pre-order walk; see
-    /// [`Self::resolved_tags`] for the tie-break rationale.
-    fn walk_children(
-        &self,
-        parent: Option<Tag>,
-        children: &BTreeMap<Option<Tag>, BTreeSet<Tag>>,
-        out: &mut Vec<Tag>,
-    ) {
-        let Some(siblings) = children.get(&parent) else {
-            return;
-        };
-        // `BTreeSet` iterates ascending; `.rev()` gives the descending
-        // sibling order this module's tie-break convention calls for.
-        for &tag in siblings.iter().rev() {
-            if !self.deleted.contains(&tag) {
-                out.push(tag);
-            }
-            self.walk_children(Some(tag), children, out);
-        }
-    }
 }
+
+const MAGIC: &[u8] = b"MCSNAP\x02";
 
 /// Why [`DocState::load`] could not reconstruct a state from a byte blob.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -407,6 +437,9 @@ impl<'a> Cursor<'a> {
             replica: crate::tag::ReplicaId((v >> 64) as u64),
             counter: v as u64,
         })
+    }
+    fn char(&mut self) -> Result<char, LoadError> {
+        char::from_u32(self.u32()?).ok_or(LoadError::BadChar)
     }
     fn string(&mut self) -> Result<String, LoadError> {
         let len = self.u32()? as usize;
@@ -459,7 +492,7 @@ mod tests {
         let ops = [
             Op::Ins { tag: a, after: None, val: 'x' },
             Op::Ins { tag: b, after: Some(a), val: 'y' },
-            Op::Del { target: a },
+            Op::Del { target: a, ts: Lamport(3) },
             Op::SetReg {
                 node: b,
                 key: "k".into(),
@@ -494,7 +527,7 @@ mod tests {
         let mut s = DocState::new();
         s.apply(Op::Ins { tag: a, after: None, val: 'x' });
         s.apply(Op::Ins { tag: b, after: Some(a), val: 'é' });
-        s.apply(Op::Del { target: a });
+        s.apply(Op::Del { target: a, ts: Lamport(3) });
         s.apply(Op::SetReg {
             node: b,
             key: "k颜色".into(),
@@ -584,7 +617,7 @@ mod tests {
         assert!(!state.contains(far));
         // Poisoning must not mutate state at all.
         assert_eq!(state, empty);
-        assert_eq!(state.local_frontier(), 0);
+        assert_eq!(state.frontier(), Lamport(0));
 
         // A tag just inside the window (relative to the current, still-0
         // frontier) is not poisoned.
@@ -595,8 +628,6 @@ mod tests {
 
     #[test]
     fn set_reg_with_far_future_ts_is_poison_even_when_node_is_known() {
-        use crate::tag::Lamport;
-
         let mut state = DocState::new();
         let node = tag(1, 1);
 
@@ -611,7 +642,7 @@ mod tests {
         // so the top-level `apply` ceiling check alone would let this
         // through; the `ts` must independently be checked against the same
         // poison window inside the `SetReg` arm.
-        let poisoned_ts = Lamport(state.local_frontier() + POISON_WINDOW + 10);
+        let poisoned_ts = Lamport(state.frontier().0 + POISON_WINDOW + 10);
         let op = Op::SetReg {
             node,
             key: "color".into(),
@@ -626,5 +657,99 @@ mod tests {
         // Poisoning must not mutate state at all — in particular, it must
         // not insert into the `regs` map.
         assert_eq!(state, before);
+    }
+
+    fn ins(t: Tag, after: Option<Tag>, val: char) -> Op {
+        Op::Ins { tag: t, after, val }
+    }
+
+    fn text(s: &DocState) -> String {
+        s.visible().into_iter().map(|(_, c)| c).collect()
+    }
+
+    #[test]
+    fn insert_after_a_newer_element_is_poison() {
+        let mut s = DocState::new();
+        s.apply(ins(tag(1, 5), None, 'a'));
+        assert_eq!(s.apply(ins(tag(2, 5), Some(tag(1, 5)), 'b')), Applied::Poisoned);
+        assert_eq!(s.apply(ins(tag(2, 4), Some(tag(2, 4)), 'b')), Applied::Poisoned);
+    }
+
+    #[test]
+    fn repeated_deletes_are_order_independent() {
+        let ops = [
+            ins(tag(1, 1), None, 'a'),
+            Op::Del { target: tag(1, 1), ts: Lamport(4) },
+            Op::Del { target: tag(1, 1), ts: Lamport(9) },
+        ];
+        let mut fwd = DocState::new();
+        let mut rev = DocState::new();
+        for op in ops.iter() { fwd.apply(op.clone()); }
+        for op in ops.iter().rev() { rev.apply(op.clone()); }
+        assert_eq!(fwd.snapshot_bytes(), rev.snapshot_bytes());
+        assert_eq!(fwd.frontier(), Lamport(9));
+    }
+
+    #[test]
+    fn gc_below_watermark_preserves_converged_state() {
+        // a - b - c typed as a chain, `d` a sibling of `b`; `b` deleted. `b`
+        // is interior, so dropping it must not disturb where `c` sits.
+        let (a, b, c, d) = (tag(1, 1), tag(1, 2), tag(1, 3), tag(2, 4));
+        let mut s = DocState::new();
+        for op in [ins(a, None, 'a'), ins(b, Some(a), 'b'), ins(c, Some(b), 'c'), ins(d, Some(a), 'd')] {
+            s.apply(op);
+        }
+        s.apply(Op::SetReg { node: b, key: "k".into(), val: "v".into(), ts: Lamport(5), replica: ReplicaId(1) });
+        s.apply(Op::Del { target: b, ts: Lamport(6) });
+        let full = s.clone();
+
+        assert_eq!(s.compact(Lamport(6)), 1);
+        assert_eq!(s.tombstones(), 0);
+        assert!(!s.contains(b));
+        assert_eq!(s.reg(b, "k"), None);
+        assert_eq!(text(&s), text(&full));
+        assert_eq!(text(&s), "adc");
+
+        // Later edits land in the same place with or without compaction.
+        let mut full = full;
+        for op in [ins(tag(2, 7), Some(a), 'x'), ins(tag(1, 8), Some(c), 'y'), ins(tag(1, 9), None, 'z')] {
+            assert_eq!(s.apply(op.clone()), Applied::Applied);
+            full.apply(op);
+        }
+        assert_eq!(text(&s), "zaxdcy");
+        assert_eq!(text(&s), text(&full));
+
+        // Compacting in steps or all at once gives the same bytes.
+        s.compact(Lamport(9));
+        full.compact(Lamport(9));
+        assert_eq!(s.snapshot_bytes(), full.snapshot_bytes());
+        assert_eq!(DocState::load(&s.snapshot_bytes()).unwrap(), s);
+    }
+
+    #[test]
+    fn gc_keeps_a_tombstone_that_a_newer_node_hangs_from() {
+        let (a, b) = (tag(1, 1), tag(1, 2));
+        let late = tag(2, 7); // concurrent with the delete, minted at a later time
+        let mut s = DocState::new();
+        for op in [ins(a, None, 'a'), ins(b, Some(a), 'b'), Op::Del { target: a, ts: Lamport(3) }, ins(late, Some(a), 'L')] {
+            s.apply(op);
+        }
+        assert_eq!(text(&s), "Lb");
+        assert_eq!(s.compact(Lamport(3)), 0, "`late` is still anchored to `a`");
+        assert_eq!(text(&s), "Lb");
+        assert_eq!(s.compact(Lamport(7)), 1);
+        assert_eq!(text(&s), "Lb");
+    }
+
+    #[test]
+    fn duplicates_of_compacted_ops_do_not_resurrect() {
+        let ops = [ins(tag(1, 1), None, 'a'), Op::Del { target: tag(1, 1), ts: Lamport(2) }];
+        let mut s = DocState::new();
+        for op in ops.iter().cloned() { s.apply(op); }
+        s.compact(Lamport(2));
+        let before = s.clone();
+        for op in ops { assert_eq!(s.apply(op), Applied::NoOp); }
+        assert_eq!(s, before);
+        assert_eq!(s.apply(ins(tag(2, 3), Some(tag(1, 1)), 'b')), Applied::Poisoned);
     }
 }

@@ -13,3 +13,8 @@ path = "src/lib.rs"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+log-store = { path = "../log-store" }
+merge-core = { path = "../merge-core" }
+# Pinned exactly: the `wasm-bindgen` CLI that post-processes the module must
+# be the same version (see the `wasm` target in the Makefile).
+wasm-bindgen = "=0.2.99"

@@ -25,10 +25,11 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
-use crate::segment::{encode, try_decode, Record};
+use merge_core::{crc32c, crc32c_append, Envelope};
 
-/// Default rotation threshold: [`Writer::append`] reports [`Appended::rotate`]
-/// once the segment reaches this size.
+use crate::segment::{encode, try_decode, MAX_PAYLOAD};
+
+/// Default rotation threshold; see [`Writer::is_full`].
 pub const DEFAULT_SEGMENT_CAP: u64 = 4 * 1024 * 1024;
 
 /// A seekable byte sink that can be flushed to stable storage and truncated.
@@ -89,22 +90,18 @@ impl BlockDev for FileDev {
     }
 }
 
-/// Outcome of a successful [`Writer::append`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Appended {
-    /// Byte offset of the record just written.
-    pub offset: u64,
-    /// `true` once the segment has reached its size cap and the caller should
-    /// [`Writer::rotate`] to a fresh segment before the next append.
-    pub rotate: bool,
-}
-
 /// Append-only writer over a single [`BlockDev`] segment.
 pub struct Writer<D: BlockDev> {
     dev: D,
     /// End of the last fully-committed record; where the next one starts.
     cursor: u64,
+    /// CRC32C of the committed records.
+    crc: u32,
     cap: u64,
+    /// Set when a flush fails. What reached the disk is then unknown, and a
+    /// later flush can succeed without having written it, so nothing more is
+    /// accepted until the segment is reopened and rescanned.
+    failed: bool,
 }
 
 impl<D: BlockDev> Writer<D> {
@@ -112,12 +109,28 @@ impl<D: BlockDev> Writer<D> {
     /// the segment is truncated to the end of its last cleanly-decodable
     /// record, and the write cursor is set there.
     pub fn open(mut dev: D) -> io::Result<Self> {
-        let cursor = recover_cursor(&mut dev)?;
-        dev.truncate(cursor)?;
+        let buf = dev.read_all()?;
+        let mut end = 0;
+        while let Ok((_, consumed)) = try_decode(&buf[end..]) {
+            end += consumed;
+        }
+        Self::resume(dev, &buf[..end])
+    }
+
+    /// Open a writer over a segment that has already been scanned, whose
+    /// committed records are `committed`. Anything after them is cut off.
+    pub fn resume(mut dev: D, committed: &[u8]) -> io::Result<Self> {
+        let cursor = committed.len() as u64;
+        if dev.len()? > cursor {
+            dev.truncate(cursor)?;
+            dev.sync()?;
+        }
         Ok(Writer {
             dev,
             cursor,
+            crc: crc32c(committed),
             cap: DEFAULT_SEGMENT_CAP,
+            failed: false,
         })
     }
 
@@ -132,32 +145,56 @@ impl<D: BlockDev> Writer<D> {
         self.cursor
     }
 
+    /// CRC32C of the committed records.
+    pub fn committed_crc(&self) -> u32 {
+        self.crc
+    }
+
+    /// Whether the segment has reached its size cap, so that the caller
+    /// should [`rotate`](Self::rotate) before the next append.
+    pub fn is_full(&self) -> bool {
+        self.cursor >= self.cap
+    }
+
     /// Append one record, length-last: body + fsync, then length + CRC +
-    /// fsync. On an I/O error (e.g. `ENOSPC`) the cursor is left unmoved and
-    /// the caller sees an `Err`; any bytes written past the cursor carry no
-    /// committed length/CRC and are discarded by the next `open`.
-    pub fn append(&mut self, rec: &Record) -> io::Result<Appended> {
-        let bytes = encode(rec);
-        let start = self.cursor;
-        let len_field = &bytes[0..4];
-        let body = &bytes[4..bytes.len() - 4];
-        let crc_field = &bytes[bytes.len() - 4..];
+    /// fsync. On an error the record is not committed and the cursor has not
+    /// moved. Running out of space is retryable; a failed flush is not (see
+    /// [`Writer`]'s `failed` flag), and every later append fails until the
+    /// segment is reopened.
+    pub fn append(&mut self, env: &Envelope) -> io::Result<()> {
+        if self.failed {
+            return Err(io::Error::other("an earlier flush failed; reopen the log"));
+        }
+        let bytes = encode(env);
+        if bytes.len() > MAX_PAYLOAD as usize {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "op exceeds 1 MiB"));
+        }
+        if let Err(e) = self.write_record(&bytes) {
+            // Best effort. If this fails too, the leftover bytes are cut off
+            // by the next append or by recovery.
+            let _ = self.dev.truncate(self.cursor);
+            return Err(e);
+        }
+        self.crc = crc32c_append(self.crc, &bytes);
+        self.cursor += bytes.len() as u64;
+        Ok(())
+    }
+
+    fn write_record(&mut self, bytes: &[u8]) -> io::Result<()> {
+        let (start, end) = (self.cursor, self.cursor + bytes.len() as u64);
 
         // Step 1: record body, leaving length + CRC slots uncommitted.
-        self.dev.write_at(start + 4, body)?;
-        self.dev.sync()?;
+        self.dev.write_at(start + 4, &bytes[4..bytes.len() - 4])?;
+        self.flush()?;
 
-        // Step 2: length prefix and trailing CRC, then fsync.
-        self.dev.write_at(start, len_field)?;
-        self.dev
-            .write_at(start + bytes.len() as u64 - 4, crc_field)?;
-        self.dev.sync()?;
+        // Step 2: length prefix and trailing CRC.
+        self.dev.write_at(start, &bytes[..4])?;
+        self.dev.write_at(end - 4, &bytes[bytes.len() - 4..])?;
+        self.flush()
+    }
 
-        self.cursor = start + bytes.len() as u64;
-        Ok(Appended {
-            offset: start,
-            rotate: self.cursor >= self.cap,
-        })
+    fn flush(&mut self) -> io::Result<()> {
+        self.dev.sync().inspect_err(|_| self.failed = true)
     }
 
     /// Consume this writer and hand back the underlying device (e.g. to start
@@ -166,30 +203,20 @@ impl<D: BlockDev> Writer<D> {
         self.dev
     }
 
-    /// Reset onto a fresh (empty) device, for segment rotation.
+    /// Move on to a fresh (empty) device, for segment rotation.
     pub fn rotate(&mut self, mut fresh: D) -> io::Result<()> {
         fresh.truncate(0)?;
         self.dev = fresh;
         self.cursor = 0;
+        self.crc = 0;
         Ok(())
     }
-}
-
-/// Scan `dev` from the start and return the offset at the end of the last
-/// record that decodes cleanly. Anything after that is a torn tail.
-fn recover_cursor(dev: &mut impl BlockDev) -> io::Result<u64> {
-    let buf = dev.read_all()?;
-    let mut off = 0usize;
-    while let Ok((_, consumed)) = try_decode(&buf[off..]) {
-        off += consumed;
-    }
-    Ok(off as u64)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use merge_core::{Lamport, Op, ReplicaId, Tag};
+    use merge_core::{Op, ReplicaId, Tag};
 
     fn tag(r: u64, c: u64) -> Tag {
         Tag {
@@ -198,15 +225,12 @@ mod tests {
         }
     }
 
-    fn rec(n: u64) -> Record {
-        Record::new(
-            Lamport(0),
-            Op::Ins {
-                tag: tag(1, n),
-                after: None,
-                val: 'a',
-            },
-        )
+    fn rec(n: u64) -> Envelope {
+        Envelope {
+            origin: ReplicaId(1),
+            seq: n,
+            op: Op::Ins { tag: tag(1, n), after: None, val: 'a' },
+        }
     }
 
     /// In-memory [`BlockDev`]. `budget` caps total bytes accepted by
@@ -216,6 +240,7 @@ mod tests {
         data: Vec<u8>,
         written: u64,
         budget: u64,
+        syncs_until_failure: Option<u32>,
     }
 
     impl MemDev {
@@ -224,6 +249,7 @@ mod tests {
                 data: Vec::new(),
                 written: 0,
                 budget: u64::MAX,
+                syncs_until_failure: None,
             }
         }
         fn with_budget(budget: u64) -> Self {
@@ -231,6 +257,7 @@ mod tests {
                 data: Vec::new(),
                 written: 0,
                 budget,
+                syncs_until_failure: None,
             }
         }
     }
@@ -256,7 +283,17 @@ mod tests {
             Ok(())
         }
         fn sync(&mut self) -> io::Result<()> {
-            Ok(())
+            match &mut self.syncs_until_failure {
+                Some(0) => {
+                    self.syncs_until_failure = None;
+                    Err(io::Error::from_raw_os_error(5)) // EIO
+                }
+                Some(n) => {
+                    *n -= 1;
+                    Ok(())
+                }
+                None => Ok(()),
+            }
         }
         fn truncate(&mut self, len: u64) -> io::Result<()> {
             self.data.truncate(len as usize);
@@ -270,7 +307,7 @@ mod tests {
         }
     }
 
-    fn decode_all(buf: &[u8]) -> Vec<Record> {
+    fn decode_all(buf: &[u8]) -> Vec<Envelope> {
         let mut out = Vec::new();
         let mut off = 0;
         while let Ok((r, n)) = try_decode(&buf[off..]) {
@@ -339,14 +376,47 @@ mod tests {
     }
 
     #[test]
-    fn rotate_flag_trips_at_cap() {
+    fn failed_flush_blocks_the_log_until_it_is_reopened() {
+        let mut w = Writer::open(MemDev::new()).unwrap();
+        w.append(&rec(1)).unwrap();
+        w.dev.syncs_until_failure = Some(1); // the commit flush of the next append
+        assert!(w.append(&rec(2)).is_err());
+        assert!(w.append(&rec(2)).is_err(), "the disk works again, but its contents are suspect");
+
+        let mut w = Writer::open(w.into_dev()).unwrap();
+        w.append(&rec(2)).unwrap();
+        assert_eq!(decode_all(&w.dev.data), vec![rec(1), rec(2)]);
+    }
+
+    #[test]
+    fn an_op_too_large_to_read_back_is_refused() {
+        let op = |len| Op::SetReg {
+            node: tag(1, 1),
+            key: "k".into(),
+            val: "x".repeat(len),
+            ts: merge_core::Lamport(2),
+            replica: ReplicaId(1),
+        };
+        let env = |len| Envelope { origin: ReplicaId(1), seq: 1, op: op(len) };
+        let mut w = Writer::open(MemDev::new()).unwrap();
+        assert!(w.append(&env(1 << 20)).is_err());
+        assert_eq!(w.committed_len(), 0);
+        w.append(&env((1 << 20) - 100)).unwrap();
+        assert_eq!(decode_all(&w.dev.data).len(), 1);
+    }
+
+    #[test]
+    fn segment_fills_up_and_rotates() {
         let one = encode(&rec(1)).len() as u64;
         let mut w = Writer::open(MemDev::new()).unwrap().with_cap(one * 2);
-        assert!(!w.append(&rec(1)).unwrap().rotate);
-        assert!(w.append(&rec(2)).unwrap().rotate);
+        w.append(&rec(1)).unwrap();
+        assert!(!w.is_full());
+        w.append(&rec(2)).unwrap();
+        assert!(w.is_full());
+        assert_eq!(w.committed_crc(), crc32c(&w.dev.data));
 
         w.rotate(MemDev::new()).unwrap();
-        assert_eq!(w.committed_len(), 0);
-        assert!(!w.append(&rec(3)).unwrap().rotate);
+        assert_eq!((w.committed_len(), w.committed_crc()), (0, 0));
+        assert!(!w.is_full());
     }
 }

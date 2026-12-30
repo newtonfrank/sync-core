@@ -16,3 +16,9 @@ node_modules/
 
 # Local Claude Code worktrees & config
 .claude/
+
+# Local agent workspace
+.superpowers/
+
+# macOS AppleDouble files (non-APFS volumes)
+._*

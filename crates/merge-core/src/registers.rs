@@ -77,6 +77,12 @@ impl RegMap {
     ) -> impl Iterator<Item = (&(Tag, String), &(String, Lamport, ReplicaId))> {
         self.entries.iter()
     }
+
+    /// Drops every register for which `keep` returns false. Used by
+    /// [`crate::DocState::compact`] when it drops the node they belong to.
+    pub(crate) fn retain_nodes(&mut self, keep: impl Fn(Tag) -> bool) {
+        self.entries.retain(|(node, _), _| keep(*node));
+    }
 }
 
 #[cfg(test)]
