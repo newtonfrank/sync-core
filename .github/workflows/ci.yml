@@ -31,8 +31,10 @@ jobs:
       - run: make test-rust
       - run: make bench-merge
 
+  # WebKit runs on a Mac, as the closest thing to Safari. Its Linux builds
+  # have no origin private file system.
   browsers:
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.browser == 'webkit' && 'macos-latest' || 'ubuntu-latest' }}
     strategy:
       fail-fast: false
       matrix:
@@ -57,3 +59,8 @@ jobs:
         working-directory: web
       - run: npm run e2e -- --project=${{ matrix.browser }}
         working-directory: web
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: traces-${{ matrix.browser }}
+          path: web/test-results

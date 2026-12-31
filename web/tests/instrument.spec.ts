@@ -5,7 +5,10 @@ test("the chart has a pen for every replica and says what each is doing", async 
   const [a, b] = [await context.newPage(), await context.newPage()];
   const errors: Error[] = [];
   a.on("pageerror", (error) => errors.push(error));
-  for (const page of [a, b]) await page.goto(`/?doc=${doc}`);
+  for (const page of [a, b]) {
+    await page.goto(`/?doc=${doc}`);
+    await expect(page.getByRole("textbox")).toBeEnabled();
+  }
 
   await a.getByRole("textbox").pressSequentially("abc");
   const pens = a.getByRole("listitem");

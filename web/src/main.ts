@@ -116,7 +116,10 @@ function start(session: Session) {
 
   let announce: ReturnType<typeof setTimeout> | undefined;
   function report() {
-    link.textContent = session.link === "disconnected" ? "Reconnect" : "Disconnect";
+    // Only if it differs: WebKit drops a click whose text was replaced between
+    // press and release.
+    const label = session.link === "disconnected" ? "Reconnect" : "Disconnect";
+    if (link.textContent !== label) link.textContent = label;
     link.disabled = session.failure !== undefined;
     field.readOnly = session.failure !== undefined;
     if (session.failure !== undefined) {

@@ -427,6 +427,15 @@ test("of two equal letters, the one that was deleted goes", async ({ context }) 
   expect(await expectConverged([a, b])).toBe("");
 });
 
+test("a click counts even if the status changes in the middle of it", async ({ context }) => {
+  const a = await open(context, freshDoc());
+  await a.getByRole("button", { name: "Disconnect" }).hover();
+  await a.mouse.down();
+  await a.evaluate(() => window.session!.on.status());
+  await a.mouse.up();
+  await expect(a.getByRole("button", { name: "Reconnect" })).toBeVisible();
+});
+
 test("the page does not claim to have saved what it has not", async ({ context }) => {
   const a = await open(context, freshDoc());
   const pen = a.getByRole("listitem").first();
