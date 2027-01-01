@@ -225,7 +225,8 @@ test("saving keeps up with typing, and leaving waits for it", async ({ context }
 test("a page that cannot lock its replica does not open", async ({ context }) => {
   // Otherwise two tabs might write as the same author.
   await context.addInitScript(() => {
-    navigator.locks.request = () => Promise.reject(new DOMException("no", "SecurityError"));
+    // On the prototype, because WebKit may make a new `navigator.locks` and forget what was put on the old one.
+    LockManager.prototype.request = () => Promise.reject(new DOMException("no", "SecurityError"));
   });
   const page = await context.newPage();
   await page.goto(`/?doc=${freshDoc()}`);
