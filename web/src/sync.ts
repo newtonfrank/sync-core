@@ -325,8 +325,7 @@ async function claimReplica(doc: string, storage: Storage) {
 
   const unreadable = new Set<bigint>();
   for (const id of existing) {
-    // A page being reloaded may take a moment to let go of its lock.
-    const release = await lock(doc, id, id.toString() === mine ? 500 : 0);
+    const release = await lock(doc, id, id.toString() === mine ? patience() : 0);
     if (!release) continue;
     let log: Log | undefined;
     try {
@@ -349,6 +348,17 @@ async function claimReplica(doc: string, storage: Storage) {
   const log = await storage.open(doc, id);
   sessionStorage.setItem(remembered, id.toString());
   return { id, core: new Core(id), log, unreadable };
+}
+
+/**
+ * How long to wait for the lock on the replica this tab was before. After a
+ * reload only the old page can have it, and a slow computer may take seconds
+ * to end that page. Otherwise this tab may be a duplicate, whose original
+ * keeps the lock for good.
+ */
+function patience(): number {
+  const [page] = performance.getEntriesByType("navigation") as PerformanceNavigationTiming[];
+  return page?.type === "reload" ? 5_000 : 500;
 }
 
 /** Takes the lock on a replica, until this page goes away or the returned

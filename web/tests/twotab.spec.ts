@@ -155,6 +155,28 @@ test("opfs_evict_rehydrates_from_log", async ({ context }) => {
   expect(await expectConverged([a, b])).toBe("kept");
 });
 
+test("a reloaded tab stays the same replica when its old page is slow to go", async ({ context }) => {
+  const doc = freshDoc();
+  const a = await open(context, doc);
+  await type(a, "end", "mine");
+  await saved(a);
+  const was = await id(a);
+
+  // Stands in for the old page: next in line for its lock, and in no hurry.
+  const slow = await context.newPage();
+  await slow.goto("/tests/blank.html");
+  await slow.evaluate(async (name) => {
+    void navigator.locks.request(name, () => new Promise((release) => setTimeout(release, 2_000)));
+    while (!(await navigator.locks.query()).pending!.some((lock) => lock.name === name)) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+  }, `sync-core/${doc}/${was}`);
+
+  await a.reload();
+  await expect(text(a)).toHaveValue("mine");
+  expect(await id(a)).toBe(was);
+});
+
 /** OPFS is only reachable through a worker. */
 const withoutOpfs = (context: BrowserContext) =>
   context.addInitScript(() => {
